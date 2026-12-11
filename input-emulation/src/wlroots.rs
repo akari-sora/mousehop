@@ -458,6 +458,7 @@ impl State {
             pointer,
             keyboard,
             modifiers: Arc::new(Mutex::new(ModifierState::default())),
+            swap_alt_super: swap_alt_super_enabled(),
         };
 
         self.input_for_client.insert(client, vinput);
@@ -597,6 +598,45 @@ struct VirtualInput {
     pointer: Vp,
     keyboard: Vk,
     modifiers: Arc<Mutex<ModifierState>>,
+    /// MOUSEHOP_SWAP_ALT_SUPER=1: swap Alt and Super in keys and modifier masks arriving from peers
+    /// (for a sender whose OS already swaps them, e.g. macOS Modifier Keys with a PC keyboard).
+    swap_alt_super: bool,
+}
+
+/// `MOUSEHOP_SWAP_ALT_SUPER` set to 1 / true / yes.
+fn swap_alt_super_enabled() -> bool {
+    let on = std::env::var("MOUSEHOP_SWAP_ALT_SUPER")
+        .map(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"))
+        .unwrap_or(false);
+    if on {
+        log::info!("MOUSEHOP_SWAP_ALT_SUPER: swapping Alt and Super for events from peers");
+    }
+    on
+}
+
+/// Linux evdev codes: KEY_LEFTALT 56 <-> KEY_LEFTMETA 125, KEY_RIGHTALT 100 <-> KEY_RIGHTMETA 126.
+fn swap_alt_super_key(key: u32) -> u32 {
+    match key {
+        56 => 125,
+        125 => 56,
+        100 => 126,
+        126 => 100,
+        k => k,
+    }
+}
+
+/// Mod1 (Alt) <-> Mod4 (Super) in an X modifier mask; other bits unchanged.
+fn swap_alt_super_mask(mask: u32) -> u32 {
+    let alt = XMods::Mod1Mask.bits();
+    let sup = XMods::Mod4Mask.bits();
+    let mut out = mask & !(alt | sup);
+    if mask & alt != 0 {
+        out |= sup;
+    }
+    if mask & sup != 0 {
+        out |= alt;
+    }
+    out
 }
 
 impl VirtualInput {
@@ -645,6 +685,11 @@ impl VirtualInput {
             }
             Event::Keyboard(e) => match e {
                 KeyboardEvent::Key { time, key, state } => {
+                    let key = if self.swap_alt_super {
+                        swap_alt_super_key(key)
+                    } else {
+                        key
+                    };
                     self.keyboard.key(time, key, state as u32);
                     if let Ok(mut mods) = self.modifiers.lock() {
                         if mods.update_by_key_event(key, state) {
@@ -664,6 +709,21 @@ impl VirtualInput {
                     locked: mods_locked,
                     group,
                 } => {
+                    let (mods_depressed, mods_latched, mods_locked) = if self.swap_alt_super {
+                        (
+                            swap_alt_super_mask(mods_depressed),
+                            swap_alt_super_mask(mods_latched),
+                            swap_alt_super_mask(mods_locked),
+                        )
+                    } else {
+                        (mods_depressed, mods_latched, mods_locked)
+                    };
+                    let e = KeyboardEvent::Modifiers {
+                        depressed: mods_depressed,
+                        latched: mods_latched,
+                        locked: mods_locked,
+                        group,
+                    };
                     // Synchronize internal modifier state, assuming server is authoritative
                     if let Ok(mut mods) = self.modifiers.lock() {
                         mods.update_by_mods_event(e);
@@ -924,11 +984,37 @@ impl ModifierState {
 mod tests {
     use super::{
         DisplayGeometry, ModifierState, OutputInfo, PendingOutputInfo, XMods, display_geometry,
+        swap_alt_super_key, swap_alt_super_mask,
     };
     use input_event::{KeyboardEvent, scancode::Linux};
 
     fn update_key(modifiers: &mut ModifierState, key: Linux, pressed: bool) {
         assert!(modifiers.update_by_key_event(key as u32, u8::from(pressed)));
+    }
+
+    #[test]
+    fn swap_alt_super_swaps_keys_and_masks_only() {
+        for (a, b) in [
+            (Linux::KeyLeftAlt, Linux::KeyLeftMeta),
+            (Linux::KeyRightalt, Linux::KeyRightmeta),
+        ] {
+            assert_eq!(swap_alt_super_key(a as u32), b as u32);
+            assert_eq!(swap_alt_super_key(b as u32), a as u32);
+        }
+        assert_eq!(swap_alt_super_key(Linux::KeyLeftCtrl as u32), Linux::KeyLeftCtrl as u32);
+        assert_eq!(swap_alt_super_key(Linux::KeyA as u32), Linux::KeyA as u32);
+        let alt = XMods::Mod1Mask.bits();
+        let sup = XMods::Mod4Mask.bits();
+        let other = XMods::ShiftMask.bits() | XMods::ControlMask.bits() | XMods::LockMask.bits();
+        assert_eq!(swap_alt_super_mask(alt), sup);
+        assert_eq!(swap_alt_super_mask(sup), alt);
+        assert_eq!(swap_alt_super_mask(alt | sup), alt | sup);
+        assert_eq!(swap_alt_super_mask(other | alt), other | sup);
+        assert_eq!(swap_alt_super_mask(other), other);
+        // keys and masks agree: swapping a key and then deriving its mask equals swapping the mask
+        let mut m = ModifierState::default();
+        assert!(m.update_by_key_event(swap_alt_super_key(Linux::KeyLeftAlt as u32), 1));
+        assert_eq!(m.mask_pressed().bits(), swap_alt_super_mask(alt));
     }
 
     #[test]
