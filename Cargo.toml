@@ -28,3 +28,8 @@ codegen-units = 1
 lto = "fat"
 strip = true
 panic = "abort"
+
+# webrtc-util 0.11.0 ends its UDP listener for good on WSAECONNRESET, which Windows
+# reports whenever a connected peer restarts. See vendor/webrtc-util/MOUSEHOP-PATCH.md.
+[patch.crates-io]
+webrtc-util = { path = "vendor/webrtc-util" }
