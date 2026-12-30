@@ -601,6 +601,13 @@ impl Emulation for WlrootsEmulation {
         true
     }
 
+    /// The layer-shell capture keeps a one-pixel surface on every edge and
+    /// starts a crossing as soon as the cursor enters it, warped or not. The
+    /// other two pixels absorb rounding on scaled outputs.
+    fn edge_warp_inset(&self) -> i32 {
+        3
+    }
+
     async fn warp_cursor_in_layout(
         &mut self,
         x: i32,

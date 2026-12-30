@@ -53,17 +53,24 @@ pub enum EdgeWarpOutcome {
 
 /// Projects `cross_fraction` onto `edge`, measured over the half-open
 /// cross-axis `range` when one is given and it overlaps the layout, otherwise
-/// over the bounding union.
+/// over the bounding union. The point lies `inset` units inside the edge.
 fn edge_warp_projection(
     layout: &DisplayLayout,
     edge: DisplayEdge,
     cross_fraction: f64,
     range: Option<(i32, i32)>,
+    inset: i32,
 ) -> Option<((i32, i32), (i32, i32))> {
     let bounds = layout.bounds()?;
     let global = range
         .and_then(|range| layout.project_fraction_in_range(edge, cross_fraction, range))
         .or_else(|| layout.project_fraction(edge, cross_fraction))?;
+    let global = match edge {
+        DisplayEdge::Left => (global.0.saturating_add(inset), global.1),
+        DisplayEdge::Right => (global.0.saturating_sub(inset), global.1),
+        DisplayEdge::Top => (global.0, global.1.saturating_add(inset)),
+        DisplayEdge::Bottom => (global.0, global.1.saturating_sub(inset)),
+    };
     let origin = bounds.origin();
     let relative = (
         i32::try_from(i64::from(global.0) - i64::from(origin.0)).ok()?,
@@ -376,8 +383,9 @@ impl InputEmulation {
             .emulation
             .display_layout()
             .ok_or(EmulationError::DisplayTopologyUnavailable)?;
+        let inset = self.emulation.edge_warp_inset();
         let Some(((global_x, global_y), (x, y))) =
-            edge_warp_projection(&layout, edge, cross_fraction, cross_range)
+            edge_warp_projection(&layout, edge, cross_fraction, cross_range, inset)
         else {
             return Err(EmulationError::DisplayTopologyUnavailable);
         };
@@ -476,6 +484,14 @@ trait Emulation: Send {
         false
     }
 
+    /// How far inside the entry edge a warped cursor has to land. Backends
+    /// whose capture side treats a cursor resting on the outermost pixels as a
+    /// crossing return more than zero; otherwise the warp that ends a visit
+    /// starts the next one.
+    fn edge_warp_inset(&self) -> i32 {
+        0
+    }
+
     /// Apply a union-relative target using the exact layout snapshot that was
     /// used to project it. Geometry-aware backends override this to avoid
     /// mixing the target from one hotplug generation with the extent/origin
@@ -515,21 +531,21 @@ mod display_tests {
             (836, 1728, 1280, 360),
         ]);
         assert_eq!(
-            edge_warp_projection(&linux, DisplayEdge::Right, 500.5 / 2088.0, None),
+            edge_warp_projection(&linux, DisplayEdge::Right, 500.5 / 2088.0, None, 0),
             Some(((3071, 500), (4095, 500))),
         );
         assert_eq!(
-            edge_warp_projection(&linux, DisplayEdge::Right, 1800.5 / 2088.0, None),
+            edge_warp_projection(&linux, DisplayEdge::Right, 1800.5 / 2088.0, None, 0),
             Some(((2115, 1800), (3139, 1800))),
         );
 
         let mac = DisplayLayout::new([(0, 0, 3072, 1728), (-1728, 0, 1728, 1117)]);
         assert_eq!(
-            edge_warp_projection(&mac, DisplayEdge::Left, 500.5 / 1728.0, None),
+            edge_warp_projection(&mac, DisplayEdge::Left, 500.5 / 1728.0, None, 0),
             Some(((-1728, 500), (0, 500))),
         );
         assert_eq!(
-            edge_warp_projection(&mac, DisplayEdge::Left, 1500.5 / 1728.0, None),
+            edge_warp_projection(&mac, DisplayEdge::Left, 1500.5 / 1728.0, None, 0),
             Some(((0, 1500), (1728, 1500))),
         );
     }
@@ -539,17 +555,31 @@ mod display_tests {
         // External display facing the peer, laptop hanging below it.
         let layout = DisplayLayout::new([(0, 0, 1600, 900), (-320, 900, 1280, 800)]);
         assert_eq!(
-            edge_warp_projection(&layout, DisplayEdge::Right, 0.5, Some((0, 900))),
+            edge_warp_projection(&layout, DisplayEdge::Right, 0.5, Some((0, 900)), 0),
             Some(((1599, 450), (1919, 450))),
         );
         assert_eq!(
-            edge_warp_projection(&layout, DisplayEdge::Right, 0.5, None),
+            edge_warp_projection(&layout, DisplayEdge::Right, 0.5, None, 0),
             Some(((1599, 850), (1919, 850))),
         );
         // A range off the layout falls back to the union.
         assert_eq!(
-            edge_warp_projection(&layout, DisplayEdge::Right, 0.5, Some((2000, 3000))),
+            edge_warp_projection(&layout, DisplayEdge::Right, 0.5, Some((2000, 3000)), 0),
             Some(((1599, 850), (1919, 850))),
         );
+    }
+
+    #[test]
+    fn an_inset_edge_warp_stays_clear_of_every_edge() {
+        let layout = DisplayLayout::new([(0, 0, 1600, 900), (-320, 900, 1280, 800)]);
+        let global = |edge, fraction| {
+            edge_warp_projection(&layout, edge, fraction, None, 3).map(|(global, _)| global)
+        };
+        assert_eq!(global(DisplayEdge::Right, 0.25), Some((1596, 425)));
+        assert_eq!(global(DisplayEdge::Right, 0.75), Some((956, 1275)));
+        assert_eq!(global(DisplayEdge::Left, 0.25), Some((3, 425)));
+        assert_eq!(global(DisplayEdge::Left, 0.75), Some((-317, 1275)));
+        assert_eq!(global(DisplayEdge::Top, 0.5), Some((640, 3)));
+        assert_eq!(global(DisplayEdge::Bottom, 0.5), Some((640, 1696)));
     }
 }
