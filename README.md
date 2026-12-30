@@ -57,6 +57,9 @@ Most current desktop environments and operating systems are fully supported, thi
 > - **Sway / wlroots**: Wlroots based compositors without libei support on the receiving end currently do not handle modifier events on the client side.
 > This results in CTRL / SHIFT / ALT / SUPER keys not working with a sending device that is NOT using the `layer-shell` backend
 >
+> - **Remapped keys on a wlroots receiver**: Caps Lock as Compose, Control or Escape, AltGr and similar follow the keymap of the compositor (read through
+> `libxkbcommon`, which every Wayland desktop installs). Restart Mousehop after a change of the layout or its options.
+>
 > - **Wayfire**: If you are using [Wayfire](https://github.com/WayfireWM/wayfire), make sure to use a recent version (must be newer than October 23rd) and **add `shortcuts-inhibit` to the list of plugins in your wayfire config!**
 > Otherwise input capture will not work.
 >

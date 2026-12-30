@@ -39,9 +39,12 @@ use input_event::{Event, KeyboardEvent, PointerEvent, display::DisplayLayout, sc
 
 use super::EmulationHandle;
 use super::error::WaylandBindError;
+use super::key_effects::{self, KeyEffects};
 
 struct State {
     keymap: Option<(u32, OwnedFd, u32)>,
+    /// what the keys of that keymap do to the modifiers
+    key_effects: Option<Arc<KeyEffects>>,
     /// Temporary keyboard used only to receive the compositor's
     /// keymap. The wlroots backend does not otherwise drive this
     /// Wayland event queue, so leaving the object alive would let
@@ -286,6 +289,7 @@ impl WlrootsEmulation {
             last_flush_failed: false,
             state: State {
                 keymap: None,
+                key_effects: None,
                 keymap_keyboard: None,
                 input_for_client,
                 idle_inputs: Vec::new(),
@@ -313,9 +317,13 @@ impl WlrootsEmulation {
             keyboard.release();
             emulate.queue.roundtrip(&mut emulate.state)?;
         }
-        // let fd = unsafe { &File::from_raw_fd(emulate.state.keymap.unwrap().1.as_raw_fd()) };
-        // let mmap = unsafe { MmapOptions::new().map_copy(fd).unwrap() };
-        // log::debug!("{:?}", &mmap[..100]);
+        if let Some((format, fd, size)) = emulate.state.keymap.as_ref() {
+            emulate.state.key_effects =
+                key_effects::from_keymap_fd(*format, fd.as_fd(), *size).map(Arc::new);
+            if emulate.state.key_effects.is_none() {
+                log::warn!("cannot read the keymap: remapped modifier keys may act as printed");
+            }
+        }
         Ok(emulate)
     }
 
@@ -471,7 +479,7 @@ impl State {
         let vinput = VirtualInput {
             pointer,
             keyboard,
-            modifiers: Arc::new(Mutex::new(ModifierState::default())),
+            modifiers: Arc::new(Mutex::new(ModifierState::new(self.key_effects.clone()))),
             pressed_buttons: Mutex::new(HashSet::new()),
             pressed_keys: Mutex::new(HashSet::new()),
             swap_alt_super: swap_alt_super_enabled(),
@@ -715,7 +723,7 @@ impl VirtualInput {
             }
         }
         if let Ok(mut modifiers) = self.modifiers.lock() {
-            *modifiers = ModifierState::default();
+            modifiers.clear();
         }
         self.keyboard.modifiers(0, 0, 0, 0);
     }
@@ -974,13 +982,52 @@ bitflags! {
     }
 }
 
+/// The modifiers of one virtual keyboard, as its peer's keys left them.
 #[derive(Debug, Default)]
 struct ModifierState {
-    masks: XMods,
-    pressed_keys: HashSet<scancode::Linux>,
+    held: XMods,
+    locked: XMods,
+    /// the keys that are down and hold a modifier
+    pressed_keys: HashSet<u32>,
+    /// `None`: the keymap could not be read, so keys mean what is printed on them
+    effects: Option<Arc<KeyEffects>>,
 }
 
 impl ModifierState {
+    fn new(effects: Option<Arc<KeyEffects>>) -> Self {
+        Self {
+            effects,
+            ..Default::default()
+        }
+    }
+
+    /// All keys up, nothing locked.
+    fn clear(&mut self) {
+        *self = Self::new(self.effects.take());
+    }
+
+    /// What `key` holds while it is down, and what a tap on it locks.
+    fn effect(&self, key: u32) -> (XMods, XMods) {
+        match &self.effects {
+            Some(effects) => {
+                let effect = effects.get(&key).copied().unwrap_or_default();
+                (
+                    XMods::from_bits_truncate(effect.held),
+                    XMods::from_bits_truncate(effect.toggled),
+                )
+            }
+            None => scancode::Linux::try_from(key).map_or_else(
+                |_| Default::default(),
+                |key| {
+                    (
+                        Self::pressed_mask_for_key(key),
+                        Self::locked_mask_for_key(key),
+                    )
+                },
+            ),
+        }
+    }
+
     fn pressed_mask_for_key(key: scancode::Linux) -> XMods {
         match key {
             scancode::Linux::KeyLeftShift | scancode::Linux::KeyRightShift => XMods::ShiftMask,
@@ -1005,61 +1052,52 @@ impl ModifierState {
             depressed, locked, ..
         } = evt
         {
-            let snapshot = XMods::from_bits_truncate(depressed) | XMods::from_bits_truncate(locked);
-            self.masks = snapshot;
+            // Some senders report an active Caps or Num Lock as held.
+            let locks = XMods::LockMask | XMods::Mod2Mask;
+            let depressed = XMods::from_bits_truncate(depressed);
+            self.held = depressed - locks;
+            self.locked = XMods::from_bits_truncate(locked) | (depressed & locks);
             // A snapshot is authoritative for aggregate state but cannot tell
             // us which physical side is held. Preserve known sides only while
             // their aggregate bit remains set, so a later key-up cannot revive
             // modifier state that the snapshot explicitly cleared.
-            self.pressed_keys.retain(|key| {
-                let mask = Self::pressed_mask_for_key(*key);
-                !mask.is_empty() && snapshot.contains(mask)
-            });
+            let mut pressed_keys = std::mem::take(&mut self.pressed_keys);
+            pressed_keys.retain(|key| self.held.contains(self.effect(*key).0));
+            self.pressed_keys = pressed_keys;
         }
     }
 
     fn update_by_key_event(&mut self, key: u32, state: u8) -> bool {
-        if let Ok(key) = scancode::Linux::try_from(key) {
-            log::trace!("Attempting to process modifier from: {key:#?}");
-            let pressed_mask = Self::pressed_mask_for_key(key);
-            let locked_mask = Self::locked_mask_for_key(key);
-
-            // unchanged
-            if pressed_mask.is_empty() && locked_mask.is_empty() {
-                log::trace!("{key:#?} is not a modifier key");
-                return false;
-            }
-
-            if !pressed_mask.is_empty() {
-                match state {
-                    1 => {
-                        self.pressed_keys.insert(key);
-                    }
-                    _ => {
-                        self.pressed_keys.remove(&key);
-                    }
-                }
-                let still_pressed = self
-                    .pressed_keys
-                    .iter()
-                    .copied()
-                    .any(|pressed| Self::pressed_mask_for_key(pressed) == pressed_mask);
-                self.masks.set(pressed_mask, still_pressed);
-            } else if state != 1 {
-                self.masks.toggle(locked_mask);
-            }
-            true
-        } else {
-            false
+        let (held, toggled) = self.effect(key);
+        if held.is_empty() && toggled.is_empty() {
+            log::trace!("{key} is not a modifier key");
+            return false;
         }
+
+        if !held.is_empty() {
+            if state == 1 {
+                self.pressed_keys.insert(key);
+            } else {
+                self.pressed_keys.remove(&key);
+            }
+            let still_held = self
+                .pressed_keys
+                .iter()
+                .fold(XMods::empty(), |mods, key| mods | self.effect(*key).0);
+            self.held = (self.held - held) | (still_held & held);
+        }
+        if state != 1 {
+            self.locked.toggle(toggled);
+        }
+        true
     }
 
     fn mask_locks(&self) -> XMods {
-        self.masks & (XMods::LockMask | XMods::Mod2Mask | XMods::Mod3Mask)
+        self.locked
     }
 
     fn mask_pressed(&self) -> XMods {
-        self.masks & (XMods::ShiftMask | XMods::ControlMask | XMods::Mod1Mask | XMods::Mod4Mask)
+        self.held
     }
 }
 
@@ -1069,8 +1107,10 @@ mod tests {
         DisplayGeometry, ModifierState, OutputInfo, PendingOutputInfo, XMods, display_geometry,
         swap_alt_super_key, swap_alt_super_mask, track_held,
     };
+    use crate::key_effects::KeyEffect;
     use input_event::{KeyboardEvent, scancode::Linux};
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
+    use std::sync::Arc;
 
     fn update_key(modifiers: &mut ModifierState, key: Linux, pressed: bool) {
         assert!(modifiers.update_by_key_event(key as u32, u8::from(pressed)));
@@ -1128,6 +1168,54 @@ mod tests {
             update_key(&mut modifiers, right, false);
             assert_eq!(modifiers.mask_pressed(), XMods::empty());
         }
+    }
+
+    #[test]
+    fn keys_do_what_the_keymap_says() {
+        let effect = |held: XMods, toggled: XMods| KeyEffect {
+            held: held.bits(),
+            toggled: toggled.bits(),
+        };
+        let (caps, esc) = (Linux::KeyCapsLock as u32, Linux::KeyEsc as u32);
+        let none = XMods::empty();
+
+        // Caps Lock is a compose key: a tap locks nothing, and no key event
+        // is reported as a change of the modifiers
+        let mut m = ModifierState::new(Some(Arc::default()));
+        assert!(!m.update_by_key_event(caps, 1) && !m.update_by_key_event(caps, 0));
+        assert_eq!((m.mask_pressed(), m.mask_locks()), (none, none));
+
+        // Caps Lock is a Control key, Escape is Caps Lock, right Alt is AltGr
+        let altgr = Linux::KeyRightalt as u32;
+        let effects = Arc::new(HashMap::from([
+            (caps, effect(XMods::ControlMask, none)),
+            (esc, effect(none, XMods::LockMask)),
+            (altgr, effect(XMods::Mod5Mask, none)),
+        ]));
+        let mut m = ModifierState::new(Some(effects));
+        assert!(m.update_by_key_event(caps, 1) && m.update_by_key_event(altgr, 1));
+        assert_eq!(m.mask_pressed(), XMods::ControlMask | XMods::Mod5Mask);
+        assert!(m.update_by_key_event(caps, 0));
+        assert_eq!((m.mask_pressed(), m.mask_locks()), (XMods::Mod5Mask, none));
+        assert!(m.update_by_key_event(esc, 1) && m.update_by_key_event(esc, 0));
+        assert_eq!(m.mask_locks(), XMods::LockMask);
+
+        // the keymap survives a reset, the state does not
+        m.clear();
+        assert_eq!((m.mask_pressed(), m.mask_locks()), (none, none));
+        assert!(m.update_by_key_event(esc, 0));
+        assert_eq!(m.mask_locks(), XMods::LockMask);
+    }
+
+    #[test]
+    fn without_a_keymap_the_keys_mean_what_is_printed_on_them() {
+        let mut m = ModifierState::default();
+        update_key(&mut m, Linux::KeyCapsLock, true);
+        assert_eq!(m.mask_locks(), XMods::empty());
+        update_key(&mut m, Linux::KeyCapsLock, false);
+        assert_eq!(m.mask_locks(), XMods::LockMask);
+        update_key(&mut m, Linux::KeyCapsLock, false);
+        assert_eq!(m.mask_locks(), XMods::empty());
     }
 
     #[test]

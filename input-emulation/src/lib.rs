@@ -20,6 +20,8 @@ mod windows;
 mod x11;
 
 #[cfg(all(unix, feature = "wlroots", not(target_os = "macos")))]
+mod key_effects;
+#[cfg(all(unix, feature = "wlroots", not(target_os = "macos")))]
 mod wlroots;
 
 #[cfg(all(unix, feature = "remote_desktop_portal", not(target_os = "macos")))]
