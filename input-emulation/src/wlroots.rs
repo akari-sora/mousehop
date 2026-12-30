@@ -48,6 +48,14 @@ struct State {
     /// later keymap FDs accumulate unread in the compositor.
     keymap_keyboard: Option<WlKeyboard>,
     input_for_client: HashMap<EmulationHandle, VirtualInput>,
+    /// Devices of peers that left, kept for the next peer that enters.
+    /// They are not destroyed on every crossing: Hyprland drops the active
+    /// pointer lock whenever any pointer is removed (`destroyPointer` calls
+    /// `unconstrainMouse`). A peer's `Leave` or its heartbeat timeout arrives
+    /// while our own capture already holds that lock, so the destruction
+    /// ended the capture and threw the cursor back about a second after
+    /// crossing.
+    idle_inputs: Vec<VirtualInput>,
     seat: wl_seat::WlSeat,
     qh: QueueHandle<Self>,
     vpm: VpManager,
@@ -280,6 +288,7 @@ impl WlrootsEmulation {
                 keymap: None,
                 keymap_keyboard: None,
                 input_for_client,
+                idle_inputs: Vec::new(),
                 seat,
                 vpm,
                 vkm,
@@ -444,6 +453,11 @@ impl State {
     }
 
     fn add_client(&mut self, client: EmulationHandle) {
+        if let Some(vinput) = self.idle_inputs.pop() {
+            self.input_for_client.insert(client, vinput);
+            return;
+        }
+
         let pointer: Vp = self.vpm.create_virtual_pointer(None, &self.qh, ());
         let keyboard: Vk = self.vkm.create_virtual_keyboard(&self.seat, &self.qh, ());
 
@@ -458,6 +472,7 @@ impl State {
             pointer,
             keyboard,
             modifiers: Arc::new(Mutex::new(ModifierState::default())),
+            pressed_buttons: Mutex::new(HashSet::new()),
             swap_alt_super: swap_alt_super_enabled(),
         };
 
@@ -466,9 +481,19 @@ impl State {
 
     fn destroy_client(&mut self, handle: EmulationHandle) {
         if let Some(input) = self.input_for_client.remove(&handle) {
+            input.reset();
+            self.idle_inputs.push(input);
+        }
+    }
+
+    /// Really remove every virtual device; only when the backend ends.
+    fn destroy_devices(&mut self) {
+        let active = self.input_for_client.drain().map(|(_, input)| input);
+        for input in active.chain(self.idle_inputs.drain(..)) {
             input.pointer.destroy();
             input.keyboard.destroy();
         }
+        self.warp_pointer.destroy();
     }
 
     /// Bounding rectangle of every active wl_output in the
@@ -555,7 +580,10 @@ impl Emulation for WlrootsEmulation {
         }
     }
     async fn terminate(&mut self) {
-        self.state.warp_pointer.destroy();
+        self.state.destroy_devices();
+        if let Err(e) = self.queue.flush() {
+            log::error!("{e}");
+        }
     }
 
     fn display_bounds(&mut self) -> Option<(u32, u32)> {
@@ -598,6 +626,9 @@ struct VirtualInput {
     pointer: Vp,
     keyboard: Vk,
     modifiers: Arc<Mutex<ModifierState>>,
+    /// Buttons currently held down. Destroying a pointer used to release
+    /// them; a pointer that is kept has to do it itself.
+    pressed_buttons: Mutex<HashSet<u32>>,
     /// MOUSEHOP_SWAP_ALT_SUPER=1: swap Alt and Super in keys and modifier masks arriving from peers
     /// (for a sender whose OS already swaps them, e.g. macOS Modifier Keys with a PC keyboard).
     swap_alt_super: bool,
@@ -639,7 +670,31 @@ fn swap_alt_super_mask(mask: u32) -> u32 {
     out
 }
 
+/// Remember which buttons are held; anything but 0 (released) is a press.
+fn track_button(buttons: &mut HashSet<u32>, button: u32, state: u32) {
+    if state == 0 {
+        buttons.remove(&button);
+    } else {
+        buttons.insert(button);
+    }
+}
+
 impl VirtualInput {
+    /// Return the devices to a neutral state before another peer uses them.
+    /// Keys and modifiers were already released through `release_keys`.
+    fn reset(&self) {
+        if let Ok(mut buttons) = self.pressed_buttons.lock() {
+            for button in buttons.drain() {
+                self.pointer.button(0, button, ButtonState::Released);
+                self.pointer.frame();
+            }
+        }
+        if let Ok(mut modifiers) = self.modifiers.lock() {
+            *modifiers = ModifierState::default();
+        }
+        self.keyboard.modifiers(0, 0, 0, 0);
+    }
+
     fn consume_event(&self, event: Event) -> Result<(), ()> {
         let now: u32 = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -655,6 +710,9 @@ impl VirtualInput {
                         button,
                         state,
                     } => {
+                        if let Ok(mut buttons) = self.pressed_buttons.lock() {
+                            track_button(&mut buttons, button, state);
+                        }
                         let state: ButtonState = state.try_into()?;
                         self.pointer.button(time, button, state);
                     }
@@ -984,12 +1042,23 @@ impl ModifierState {
 mod tests {
     use super::{
         DisplayGeometry, ModifierState, OutputInfo, PendingOutputInfo, XMods, display_geometry,
-        swap_alt_super_key, swap_alt_super_mask,
+        swap_alt_super_key, swap_alt_super_mask, track_button,
     };
     use input_event::{KeyboardEvent, scancode::Linux};
+    use std::collections::HashSet;
 
     fn update_key(modifiers: &mut ModifierState, key: Linux, pressed: bool) {
         assert!(modifiers.update_by_key_event(key as u32, u8::from(pressed)));
+    }
+
+    #[test]
+    fn held_buttons_are_the_ones_pressed_and_not_released() {
+        let mut held = HashSet::new();
+        track_button(&mut held, 272, 1);
+        track_button(&mut held, 273, 1);
+        track_button(&mut held, 272, 0);
+        track_button(&mut held, 274, 0);
+        assert_eq!(held, HashSet::from([273]));
     }
 
     #[test]
