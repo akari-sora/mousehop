@@ -8,7 +8,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use tokio::sync::mpsc::Sender;
 use tokio::sync::mpsc::error::TrySendError;
-use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
     EnumDisplayDevicesW, EnumDisplaySettingsW,
@@ -20,9 +20,12 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::core::{PCWSTR, w};
 
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetMessageW,
-    HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
+    CallNextHookEx, CreateWindowExW, DispatchMessageW, EDD_GET_DEVICE_INTERFACE_NAME, GetCursorPos,
+    GetMessageW, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, MSG, MSLLHOOKSTRUCT, PostThreadMessageW,
     RegisterClassW, SetTimer, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx,
     WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE, WM_DISPLAYCHANGE, WM_KEYDOWN, WM_KEYUP,
     WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE,
@@ -385,6 +388,23 @@ fn hook_watchdog_tick() {
     }
 }
 
+/// Where the cursor is right now, in the real pixels the hook reports.
+/// Inside the hook that is still the position before the current event.
+/// Unlike the last event seen, it also covers a cursor that was placed
+/// with `SetCursorPos`, which raises no hook event.
+fn resting_cursor() -> Option<(i32, i32)> {
+    let mut point = POINT::default();
+    let read = unsafe {
+        let previous = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let read = GetCursorPos(&mut point);
+        if !previous.0.is_null() {
+            SetThreadDpiAwarenessContext(previous);
+        }
+        read
+    };
+    read.ok().map(|()| (point.x, point.y))
+}
+
 fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     if wparam.0 != WM_MOUSEMOVE as usize {
         return ACTIVE_CLIENT.get().is_some();
@@ -443,7 +463,7 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
      * cursor stays where it was. Had Windows moved it, it could rest on
      * another display next to a step, and every motion measured from
      * here would be off by that distance. */
-    ENTRY_POINT.replace(prev_pos);
+    ENTRY_POINT.replace(resting_cursor().unwrap_or(prev_pos));
 
     /* notify main thread. This runs inside the WH_MOUSE_LL hook
      * proc, so it must not block: a blocked low-level hook freezes
@@ -462,6 +482,9 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         },
     ) {
         log::error!("forwarding channel full — dropped capture-begin event: {e}");
+        /* the peer never learns about this crossing: stay on the host */
+        ACTIVE_CLIENT.take();
+        return ret;
     }
     for event in host_modifier_snapshot() {
         if let Err(e) = try_send_event(active, event) {
