@@ -23,22 +23,14 @@ fn is_within_dp_boundary(point: (i32, i32), display: &RECT, pos: Position) -> bo
     }
 }
 
-/// returns whether the given position is within the display bounds with respect to the given
-/// barrier position
-///
-/// # Arguments
-///
-/// * `x`:
-/// * `y`:
-/// * `displays`:
-/// * `pos`:
-///
-/// returns: bool
-///
-fn in_bounds(point: (i32, i32), displays: &[RECT], pos: Position) -> bool {
-    displays
-        .iter()
-        .any(|d| is_within_dp_boundary(point, d, pos))
+/// Whether `display` lies in the row (for left/right) or column (for
+/// top/bottom) through `point`.
+fn shares_cross_axis(point: (i32, i32), display: &RECT, pos: Position) -> bool {
+    let (x, y) = point;
+    match pos {
+        Position::Left | Position::Right => display.top <= y && y < display.bottom,
+        Position::Top | Position::Bottom => display.left <= x && x < display.right,
+    }
 }
 
 fn in_display_region(point: (i32, i32), displays: &[RECT]) -> bool {
@@ -51,8 +43,17 @@ fn moved_across_boundary(
     displays: &[RECT],
     pos: Position,
 ) -> bool {
-    /* was within bounds, but is not anymore */
-    in_display_region(prev_pos, displays) && !in_bounds(curr_pos, displays, pos)
+    /* Was on a display and is on none anymore, past the outermost display
+     * of the row or column it came from. Only that row or column counts, so
+     * each display's own outer edge is a barrier (as in `DisplayLayout`'s
+     * exposed segments), not just the edge of the display that reaches
+     * furthest out. */
+    in_display_region(prev_pos, displays)
+        && !in_display_region(curr_pos, displays)
+        && !displays
+            .iter()
+            .filter(|d| shares_cross_axis(prev_pos, d, pos))
+            .any(|d| is_within_dp_boundary(curr_pos, d, pos))
 }
 
 pub(crate) fn entered_barrier(
@@ -96,4 +97,78 @@ pub(crate) fn clamp_to_display_bounds(
     let (min_x, max_x) = (display.left, display.right - 1);
     let (min_y, max_y) = (display.top, display.bottom - 1);
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
+        RECT {
+            left,
+            top,
+            right,
+            bottom,
+        }
+    }
+
+    /// A laptop screen with a narrower display above it, set back from the
+    /// laptop screen's left edge and reaching past its right edge.
+    fn stacked() -> [RECT; 2] {
+        [rect(0, 0, 2560, 1600), rect(982, -1080, 2902, 0)]
+    }
+
+    #[test]
+    fn every_display_has_its_own_left_edge() {
+        let displays = stacked();
+        assert_eq!(
+            entered_barrier((3, 700), (-5, 702), &displays),
+            Some(Position::Left)
+        );
+        assert_eq!(
+            entered_barrier((985, -500), (970, -503), &displays),
+            Some(Position::Left)
+        );
+    }
+
+    #[test]
+    fn every_display_has_its_own_right_edge() {
+        let displays = stacked();
+        assert_eq!(
+            entered_barrier((2558, 700), (2570, 700), &displays),
+            Some(Position::Right)
+        );
+        assert_eq!(
+            entered_barrier((2900, -500), (2910, -500), &displays),
+            Some(Position::Right)
+        );
+    }
+
+    #[test]
+    fn moving_between_displays_is_no_barrier() {
+        let displays = stacked();
+        assert_eq!(entered_barrier((985, -3), (960, 2), &displays), None);
+        assert_eq!(entered_barrier((1500, -3), (1500, 4), &displays), None);
+        assert_eq!(entered_barrier((1500, 4), (1490, -6), &displays), None);
+        let side_by_side = [rect(0, 0, 1920, 1080), rect(1920, 0, 3840, 1080)];
+        assert_eq!(
+            entered_barrier((1925, 500), (1910, 500), &side_by_side),
+            None
+        );
+    }
+
+    #[test]
+    fn exposed_top_edge_beside_the_upper_display() {
+        let displays = stacked();
+        assert_eq!(
+            entered_barrier((400, 3), (398, -4), &displays),
+            Some(Position::Top)
+        );
+    }
+
+    #[test]
+    fn leaving_from_outside_every_display_is_ignored() {
+        let displays = stacked();
+        assert_eq!(entered_barrier((970, -500), (960, -500), &displays), None);
+    }
 }
