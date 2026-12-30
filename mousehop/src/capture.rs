@@ -2509,7 +2509,10 @@ mod command_ctrl_tests {
         assert_eq!(task.cross_axis_range_at(Position::Right), None);
 
         task.set_cross_axis_range(7, Some((0, 900).into()));
-        assert_eq!(task.cross_axis_range_at(Position::Right), Some((0, 900).into()));
+        assert_eq!(
+            task.cross_axis_range_at(Position::Right),
+            Some((0, 900).into())
+        );
         task.remove_capture(7);
         assert_eq!(task.cross_axis_range_at(Position::Right), None);
     }

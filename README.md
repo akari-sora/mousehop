@@ -512,8 +512,8 @@ monitor over a 1600 px high laptop:
 cross_axis_seam = [900, 1080, 1600]
 ```
 
-It works in both directions, needs no setting on the client, and may be combined
-with `cross_axis_range`. Update it when a display, its scale or its position
+It works in both directions. Set it on one of the two machines only, otherwise
+the height is adjusted twice. It may be combined with `cross_axis_range`. Update it when a display, its scale or its position
 changes on either side; a seam outside this host's edge is ignored.
 
 The range applies when the cursor leaves for that client and when a cursor
