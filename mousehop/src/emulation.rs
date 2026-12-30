@@ -6,7 +6,7 @@ use input_emulation::{
 };
 use input_event::{
     ClipboardEvent, Event,
-    display::{DisplayEdge, DisplayLayout},
+    display::{CrossAxisRange, DisplayEdge, DisplayLayout},
 };
 use local_channel::mpsc::{Receiver, Sender, channel};
 use mousehop_ipc::IncomingPeerConfig;
@@ -288,7 +288,7 @@ enum EmulationRequest {
     /// or sensitivity from the GUI.
     SetIncomingPeers(HashMap<String, IncomingPeerConfig>),
     /// Replace the per-edge cross-axis ranges used for landing warps.
-    SetCrossAxisRanges(HashMap<mousehop_ipc::Position, (i32, i32)>),
+    SetCrossAxisRanges(HashMap<mousehop_ipc::Position, CrossAxisRange>),
     Terminate,
 }
 
@@ -361,7 +361,7 @@ impl Emulation {
     /// range rather than of the whole display union.
     pub(crate) fn set_cross_axis_ranges(
         &self,
-        ranges: HashMap<mousehop_ipc::Position, (i32, i32)>,
+        ranges: HashMap<mousehop_ipc::Position, CrossAxisRange>,
     ) {
         self.request_tx
             .send(EmulationRequest::SetCrossAxisRanges(ranges))
@@ -400,7 +400,7 @@ struct ListenTask {
     /// Cross-axis ranges of the active outgoing clients, keyed by the edge
     /// they sit on. Applied to the landing warp of a peer entering on that
     /// edge. Pushed by Service whenever the active clients change.
-    cross_axis_ranges: HashMap<mousehop_ipc::Position, (i32, i32)>,
+    cross_axis_ranges: HashMap<mousehop_ipc::Position, CrossAxisRange>,
     /// Peers that have authoritatively reported themselves locked. Input from
     /// these addresses is dropped until a confirmed unlock, guarding against
     /// queued/reordered datagrams after the sender released capture.
@@ -412,7 +412,7 @@ struct ListenTask {
 }
 
 impl ListenTask {
-    fn cross_axis_range(&self, pos: Position) -> Option<(i32, i32)> {
+    fn cross_axis_range(&self, pos: Position) -> Option<CrossAxisRange> {
         self.cross_axis_ranges.get(&to_ipc_pos(pos)).copied()
     }
 
@@ -1341,7 +1341,7 @@ enum ProxyRequest {
     WarpToEdge(
         DisplayEdge,
         f64,
-        Option<(i32, i32)>,
+        Option<CrossAxisRange>,
         oneshot::Sender<Option<EdgeWarpOutcome>>,
     ),
     /// Query and cache a fresh topology snapshot on the emulation task. Entry
@@ -1405,7 +1405,7 @@ impl EmulationProxy {
         &self,
         edge: DisplayEdge,
         cross_fraction: f64,
-        cross_range: Option<(i32, i32)>,
+        cross_range: Option<CrossAxisRange>,
     ) -> Option<EdgeWarpOutcome> {
         if !self.emulation_active.get() {
             return None;

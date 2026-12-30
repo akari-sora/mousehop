@@ -707,6 +707,7 @@ impl Service {
                 require_crossing_modifier: c.require_crossing_modifier,
                 crossing_modifier: c.crossing_modifier,
                 cross_axis_range: c.cross_axis_range,
+                cross_axis_seam: c.cross_axis_seam,
             })
             .collect();
         self.config.set_clients(clients);

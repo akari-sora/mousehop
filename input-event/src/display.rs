@@ -6,6 +6,59 @@
 //! in-layout cursor coordinate, so the right and bottom edges use the final
 //! contained coordinate rather than the exclusive rectangle end.
 
+/// A half-open stretch `start..end` of a display edge, in global coordinates,
+/// that faces a peer. It may be cut in two at `seam`, for stacked displays
+/// whose boundary does not sit at the same fraction on both machines.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CrossAxisRange {
+    pub start: i32,
+    pub end: i32,
+    pub seam: Option<CrossAxisSeam>,
+}
+
+/// Where two stacked displays meet: `at` in this host's global coordinates,
+/// `peer` as the lengths of the peer's edge before and after its own seam.
+/// Only the ratio of the two lengths matters, so any unit works.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct CrossAxisSeam {
+    pub at: i32,
+    pub peer: (u32, u32),
+}
+
+impl CrossAxisRange {
+    /// Covers every display, for a seam that is set without a range.
+    pub const WHOLE: (i32, i32) = (i32::MIN, i32::MAX);
+
+    /// The seam as fractions of (this edge, the peer's edge). `None` unless it
+    /// falls strictly inside both.
+    fn seam_fractions(&self, start: i32, length: u32) -> Option<(f64, f64)> {
+        let seam = self.seam?;
+        let (before, after) = (f64::from(seam.peer.0), f64::from(seam.peer.1));
+        let own = (f64::from(seam.at) - f64::from(start)) / f64::from(length);
+        let peer = before / (before + after);
+        (own > 0.0 && own < 1.0 && peer > 0.0 && peer < 1.0).then_some((own, peer))
+    }
+}
+
+impl From<(i32, i32)> for CrossAxisRange {
+    fn from((start, end): (i32, i32)) -> Self {
+        Self {
+            start,
+            end,
+            seam: None,
+        }
+    }
+}
+
+/// Stretches `0..=from` onto `0..=to` and `from..=1` onto `to..=1`.
+fn bend(fraction: f64, from: f64, to: f64) -> f64 {
+    if fraction < from {
+        fraction / from * to
+    } else {
+        to + (fraction - from) / (1.0 - from) * (1.0 - to)
+    }
+}
+
 /// A side of a logical display layout.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum DisplayEdge {
@@ -419,9 +472,15 @@ impl DisplayLayout {
         &self,
         edge: DisplayEdge,
         fraction: f64,
-        range: (i32, i32),
+        range: impl Into<CrossAxisRange>,
     ) -> Option<(i32, i32)> {
-        let (cross_start, cross_length) = self.cross_range_overlap(edge, range)?;
+        let range = range.into();
+        let (cross_start, cross_length) =
+            self.cross_range_overlap(edge, (range.start, range.end))?;
+        let fraction = match range.seam_fractions(cross_start, cross_length) {
+            Some((own, peer)) if fraction.is_finite() => bend(fraction.clamp(0.0, 1.0), peer, own),
+            _ => fraction,
+        };
         self.project_fraction_over(edge, fraction, cross_start, cross_length)
     }
 
@@ -434,11 +493,17 @@ impl DisplayLayout {
         &self,
         edge: DisplayEdge,
         point: (i32, i32),
-        range: (i32, i32),
+        range: impl Into<CrossAxisRange>,
     ) -> Option<f64> {
-        let (cross_start, cross_length) = self.cross_range_overlap(edge, range)?;
+        let range = range.into();
+        let (cross_start, cross_length) =
+            self.cross_range_overlap(edge, (range.start, range.end))?;
         let offset = f64::from(edge.cross_coordinate(point)) - f64::from(cross_start);
-        Some((offset / f64::from(cross_length)).clamp(0.0, 1.0))
+        let fraction = (offset / f64::from(cross_length)).clamp(0.0, 1.0);
+        Some(match range.seam_fractions(cross_start, cross_length) {
+            Some((own, peer)) => bend(fraction, own, peer),
+            None => fraction,
+        })
     }
 
     /// Returns the start and non-zero length of `range` intersected with the
@@ -499,7 +564,9 @@ fn nearest_segment(segments: &[EdgeSegment], desired: i32) -> Option<(EdgeSegmen
 
 #[cfg(test)]
 mod tests {
-    use super::{DisplayEdge, DisplayLayout, DisplayRect, EdgeSegment};
+    use super::{
+        CrossAxisRange, CrossAxisSeam, DisplayEdge, DisplayLayout, DisplayRect, EdgeSegment,
+    };
 
     const LINUX_RECTS: [(i32, i32, u32, u32); 3] = [
         (-1024, 0, 1024, 600),  // DVI-I-1
@@ -986,5 +1053,77 @@ mod tests {
             layout.project_fraction(DisplayEdge::Top, 0.0),
             Some((-320, 900))
         );
+    }
+
+    #[test]
+    fn a_seam_maps_each_stacked_display_onto_its_counterpart() {
+        // A monitor over a laptop on both machines, split differently.
+        let host = DisplayLayout::new([(0, 0, 1600, 900), (-320, 900, 1280, 800)]);
+        let peer = DisplayLayout::new([(982, -1080, 1920, 1080), (0, 0, 2560, 1600)]);
+        let range = CrossAxisRange {
+            start: i32::MIN,
+            end: i32::MAX,
+            seam: Some(CrossAxisSeam {
+                at: 900,
+                peer: (1080, 1600),
+            }),
+        };
+        let to_peer = |point| {
+            let fraction = host
+                .cross_fraction_in_range(DisplayEdge::Right, point, range)
+                .unwrap();
+            // The peer measures over its whole union, as every version does,
+            // and gets the fraction as an f32.
+            peer.project_fraction(DisplayEdge::Left, f64::from(fraction as f32))
+                .unwrap()
+        };
+        let near = |(x, y): (i32, i32), (ex, ey): (i32, i32)| x == ex && (y - ey).abs() <= 1;
+        assert!(near(to_peer((1599, 0)), (982, -1080)));
+        assert!(near(to_peer((1599, 450)), (982, -540)));
+        assert!(near(to_peer((1599, 890)), (982, -12)));
+        assert!(near(to_peer((959, 910)), (0, 20)));
+        assert!(near(to_peer((959, 1300)), (0, 800)));
+        assert!(near(to_peer((959, 1699)), (0, 1598)));
+
+        let back = |y: i32| {
+            let fraction = f64::from(((y + 1080) as f32) / 2680.0);
+            host.project_fraction_in_range(DisplayEdge::Right, fraction, range)
+                .unwrap()
+        };
+        assert!(near(back(-1080), (1599, 0)));
+        assert!(near(back(-540), (1599, 450)));
+        assert!(near(back(-12), (1599, 890)));
+        assert!(near(back(20), (959, 910)));
+        assert!(near(back(800), (959, 1300)));
+        assert!(near(back(1599), (959, 1699)));
+    }
+
+    #[test]
+    fn a_seam_that_cannot_apply_leaves_the_range_linear() {
+        let host = DisplayLayout::new([(0, 0, 1600, 900)]);
+        for (at, peer) in [
+            (900, (1080, 1600)),
+            (0, (1080, 1600)),
+            (450, (0, 1600)),
+            (450, (0, 0)),
+        ] {
+            let range = CrossAxisRange {
+                seam: Some(CrossAxisSeam { at, peer }),
+                ..(0, 900).into()
+            };
+            assert_eq!(
+                host.cross_fraction_in_range(DisplayEdge::Right, (1599, 450), range),
+                Some(0.5),
+                "{at} {peer:?}"
+            );
+            assert_eq!(
+                host.project_fraction_in_range(DisplayEdge::Right, 0.5, range),
+                Some((1599, 450))
+            );
+            assert_eq!(
+                host.project_fraction_in_range(DisplayEdge::Right, f64::NAN, range),
+                None
+            );
+        }
     }
 }

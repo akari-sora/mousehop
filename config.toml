@@ -24,6 +24,9 @@ ips = ["192.168.178.156"]
 # optional: measure crossings over this y range of this host's displays
 # (an x range for top/bottom clients) instead of all of them
 # cross_axis_range = [0, 900]
+# optional: this host's stacked displays meet at y = 900, the client's meet
+# after 1080 of its 1080 + 1600 pixels
+# cross_axis_seam = [900, 1080, 1600]
 
 # define a client on the left side with IP address 192.168.178.189
 [[clients]]

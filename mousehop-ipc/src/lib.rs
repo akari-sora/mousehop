@@ -402,6 +402,12 @@ pub struct ClientConfig {
     /// union of all displays. `None` keeps the union.
     #[serde(default)]
     pub cross_axis_range: Option<(i32, i32)>,
+    /// Optional `(at, before, after)`: this host's stacked displays meet at
+    /// global coordinate `at` on the edge facing this client, and the client's
+    /// meet after `before` of its `before + after` units. Each part is then
+    /// mapped onto its counterpart instead of scaling the whole edge.
+    #[serde(default)]
+    pub cross_axis_seam: Option<(i32, u32, u32)>,
 }
 
 impl Default for ClientConfig {
@@ -419,6 +425,7 @@ impl Default for ClientConfig {
             require_crossing_modifier: false,
             crossing_modifier: CrossingModifier::default(),
             cross_axis_range: None,
+            cross_axis_seam: None,
         }
     }
 }

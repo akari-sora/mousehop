@@ -15,7 +15,7 @@ use tokio::time::Sleep;
 
 use input_event::{
     CrossingModifier, Event, KeyboardEvent, PointerEvent,
-    display::{DisplayEdge, DisplayLayout},
+    display::{CrossAxisRange, DisplayEdge, DisplayLayout},
     scancode,
 };
 
@@ -268,7 +268,7 @@ pub struct InputCapture {
     /// Optional half-open cross-axis range (host coordinates) per position.
     /// While it overlaps the display layout, leave and return fractions on
     /// that edge are measured over it instead of the whole bounding union.
-    cross_axis_ranges: HashMap<Position, (i32, i32)>,
+    cross_axis_ranges: HashMap<Position, CrossAxisRange>,
     /// True when wall_pressure has crossed `release_threshold_px` and
     /// `wall_press_timer` has been armed but not yet either elapsed
     /// or been cancelled. Cleared when the peer's handover Leave
@@ -331,7 +331,7 @@ fn normalize_cursor_in_range(
     edge: DisplayEdge,
     cursor: (i32, i32),
     normalized: (f32, f32),
-    range: (i32, i32),
+    range: CrossAxisRange,
 ) -> Option<(f32, f32)> {
     if normalize_cursor_in_layout(layout, cursor) != Some(normalized) {
         return None;
@@ -474,7 +474,7 @@ impl InputCapture {
     /// fraction reported in `Begin` and the return warp on release are
     /// measured over it instead of the whole bounding union. `None` restores
     /// the union.
-    pub fn set_cross_axis_range(&mut self, pos: Position, range: Option<(i32, i32)>) {
+    pub fn set_cross_axis_range(&mut self, pos: Position, range: Option<CrossAxisRange>) {
         match range {
             Some(range) => self.cross_axis_ranges.insert(pos, range),
             None => self.cross_axis_ranges.remove(&pos),
@@ -1537,11 +1537,17 @@ mod tests {
         let union = normalize_cursor_in_layout(&layout, right).unwrap();
         assert_eq!(union.1, 450.0 / 1700.0);
         assert_eq!(
-            normalize_cursor_in_range(&layout, DisplayEdge::Right, right, union, (0, 900)),
+            normalize_cursor_in_range(&layout, DisplayEdge::Right, right, union, (0, 900).into()),
             Some((union.0, 0.5))
         );
         assert_eq!(
-            normalize_cursor_in_range(&layout, DisplayEdge::Right, right, union, (2000, 3000)),
+            normalize_cursor_in_range(
+                &layout,
+                DisplayEdge::Right,
+                right,
+                union,
+                (2000, 3000).into()
+            ),
             None,
             "a range off the layout keeps the union fraction"
         );
@@ -1554,7 +1560,7 @@ mod tests {
                 DisplayEdge::Bottom,
                 bottom,
                 union_bottom,
-                (-320, 960)
+                (-320, 960).into()
             ),
             Some((0.5, union_bottom.1))
         );
@@ -1568,7 +1574,7 @@ mod tests {
                 DisplayEdge::Right,
                 right,
                 union,
-                (0, 900)
+                (0, 900).into()
             ),
             None
         );

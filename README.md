@@ -501,6 +501,21 @@ hostname = "iridium"
 cross_axis_range = [0, 900]
 ```
 
+If both machines have two displays above each other, add
+`cross_axis_seam = [at, before, after]` so that upper meets upper and lower meets
+lower. `at` is where this host's displays meet, in the same coordinates as above;
+`before` and `after` are the lengths of the client's upper and lower display in
+its own pixels. With the layout above and a client that has a 1080 px high
+monitor over a 1600 px high laptop:
+
+```toml
+cross_axis_seam = [900, 1080, 1600]
+```
+
+It works in both directions, needs no setting on the client, and may be combined
+with `cross_axis_range`. Update it when a display, its scale or its position
+changes on either side; a seam outside this host's edge is ignored.
+
 The range applies when the cursor leaves for that client and when a cursor
 enters this host on the same edge, and it is clipped to the current display
 layout. If it no longer overlaps the displays' bounding box, for example after

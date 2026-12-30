@@ -10,7 +10,7 @@ use input_capture::{
     CaptureError, CaptureEvent, CaptureHandle, HostInputState, InputCapture, InputCaptureError,
     Position,
 };
-use input_event::{Event, KeyboardEvent, PointerEvent, scancode};
+use input_event::{Event, KeyboardEvent, PointerEvent, display::CrossAxisRange, scancode};
 use local_channel::mpsc::{Receiver, Sender, channel};
 use mousehop_ipc::CrossingModifier;
 use mousehop_proto::{
@@ -89,7 +89,7 @@ enum CaptureRequest {
         CaptureType,
         bool,
         Option<CrossingModifier>,
-        Option<(i32, i32)>,
+        Option<CrossAxisRange>,
     ),
     /// destory a capture client
     Destroy(CaptureHandle),
@@ -175,7 +175,7 @@ impl Capture {
         capture_type: CaptureType,
         command_as_ctrl: bool,
         crossing_modifier: Option<CrossingModifier>,
-        cross_axis_range: Option<(i32, i32)>,
+        cross_axis_range: Option<CrossAxisRange>,
     ) {
         let pos = to_capture_pos(pos);
         self.request_tx
@@ -567,7 +567,7 @@ struct CaptureRegistration {
     command_as_ctrl: bool,
     crossing_modifier: Option<CrossingModifier>,
     /// Host cross-axis range the leave/return fractions are measured over.
-    cross_axis_range: Option<(i32, i32)>,
+    cross_axis_range: Option<CrossAxisRange>,
 }
 
 struct CaptureTask {
@@ -788,14 +788,14 @@ impl CaptureTask {
         }
     }
 
-    fn cross_axis_range_at(&self, pos: Position) -> Option<(i32, i32)> {
+    fn cross_axis_range_at(&self, pos: Position) -> Option<CrossAxisRange> {
         self.captures
             .iter()
             .find(|capture| capture.pos == pos && capture.capture_type == CaptureType::Default)
             .and_then(|capture| capture.cross_axis_range)
     }
 
-    fn set_cross_axis_range(&mut self, handle: CaptureHandle, range: Option<(i32, i32)>) {
+    fn set_cross_axis_range(&mut self, handle: CaptureHandle, range: Option<CrossAxisRange>) {
         if let Some(capture) = self
             .captures
             .iter_mut()

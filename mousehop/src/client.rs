@@ -5,6 +5,7 @@ use std::{
     rc::Rc,
 };
 
+use input_event::display::{CrossAxisRange, CrossAxisSeam};
 use slab::Slab;
 
 use mousehop_ipc::{
@@ -16,6 +17,22 @@ use crate::config::ConfigClient;
 #[derive(Clone, Default)]
 pub struct ClientManager {
     clients: Rc<RefCell<Slab<(ClientConfig, ClientState)>>>,
+}
+
+/// The part of this host's edge that faces the client, or `None` when neither
+/// a range nor a seam is configured. A seam alone covers the whole edge.
+fn facing_range(config: &ClientConfig) -> Option<CrossAxisRange> {
+    let seam = config
+        .cross_axis_seam
+        .map(|(at, before, after)| CrossAxisSeam {
+            at,
+            peer: (before, after),
+        });
+    let (start, end) = match config.cross_axis_range {
+        Some(range) => range,
+        None => seam.map(|_| CrossAxisRange::WHOLE)?,
+    };
+    Some(CrossAxisRange { start, end, seam })
 }
 
 impl ClientManager {
@@ -42,6 +59,7 @@ impl ClientManager {
             require_crossing_modifier: config_client.require_crossing_modifier,
             crossing_modifier: config_client.crossing_modifier,
             cross_axis_range: config_client.cross_axis_range,
+            cross_axis_seam: config_client.cross_axis_seam,
         };
         let state = ClientState {
             active: config_client.active,
@@ -422,21 +440,21 @@ impl ClientManager {
             })
     }
 
-    pub(crate) fn cross_axis_range(&self, handle: ClientHandle) -> Option<(i32, i32)> {
+    pub(crate) fn cross_axis_range(&self, handle: ClientHandle) -> Option<CrossAxisRange> {
         self.clients
             .borrow()
             .get(handle as usize)
-            .and_then(|(config, _)| config.cross_axis_range)
+            .and_then(|(config, _)| facing_range(config))
     }
 
     /// Configured cross-axis ranges of the active clients, keyed by position.
     /// Activation keeps at most one active client per position.
-    pub(crate) fn active_cross_axis_ranges(&self) -> HashMap<Position, (i32, i32)> {
+    pub(crate) fn active_cross_axis_ranges(&self) -> HashMap<Position, CrossAxisRange> {
         self.clients
             .borrow()
             .iter()
             .filter(|(_, (_, s))| s.active)
-            .filter_map(|(_, (c, _))| Some((c.pos, c.cross_axis_range?)))
+            .filter_map(|(_, (c, _))| Some((c.pos, facing_range(c)?)))
             .collect()
     }
 
@@ -684,6 +702,7 @@ mod tests {
             require_crossing_modifier: false,
             crossing_modifier: CrossingModifier::default(),
             cross_axis_range: None,
+            cross_axis_seam: None,
         });
         (cm, handle)
     }
@@ -819,13 +838,31 @@ mod tests {
         let (mut config, _) = cm.get_state(h).expect("client");
         config.cross_axis_range = Some((0, 900));
         cm.set_config(h, config);
-        assert_eq!(cm.cross_axis_range(h), Some((0, 900)));
+        assert_eq!(cm.cross_axis_range(h), Some((0, 900).into()));
         assert!(cm.active_cross_axis_ranges().is_empty());
 
         assert!(cm.activate_client(h));
         assert_eq!(
             cm.active_cross_axis_ranges(),
-            HashMap::from([(Position::default(), (0, 900))])
+            HashMap::from([(Position::default(), (0, 900).into())])
+        );
+
+        // A seam is carried along, and works without a range too.
+        let seam = Some(CrossAxisSeam {
+            at: 900,
+            peer: (1080, 1600),
+        });
+        let (mut config, _) = cm.get_state(h).expect("client");
+        config.cross_axis_seam = Some((900, 1080, 1600));
+        cm.set_config(h, config.clone());
+        let range = cm.cross_axis_range(h).expect("range with seam");
+        assert_eq!((range.start, range.end, range.seam), (0, 900, seam));
+        config.cross_axis_range = None;
+        cm.set_config(h, config);
+        let range = cm.cross_axis_range(h).expect("seam alone");
+        assert_eq!(
+            ((range.start, range.end), range.seam),
+            (CrossAxisRange::WHOLE, seam)
         );
     }
 }

@@ -130,6 +130,10 @@ struct TomlClient {
     /// which keeps measuring crossings over the whole display union.
     #[serde(default)]
     cross_axis_range: Option<(i32, i32)>,
+    /// Optional `[at, before, after]`: where this host's stacked displays meet
+    /// on that edge, and the client's edge lengths before and after its seam.
+    #[serde(default)]
+    cross_axis_seam: Option<(i32, u32, u32)>,
 }
 
 impl ConfigToml {
@@ -355,6 +359,7 @@ pub struct ConfigClient {
     pub require_crossing_modifier: bool,
     pub crossing_modifier: CrossingModifier,
     pub cross_axis_range: Option<(i32, i32)>,
+    pub cross_axis_seam: Option<(i32, u32, u32)>,
 }
 
 impl From<TomlClient> for ConfigClient {
@@ -380,6 +385,15 @@ impl From<TomlClient> for ConfigClient {
             }
             range => range,
         };
+        let cross_axis_seam = match toml.cross_axis_seam {
+            Some((at, before, after)) if before == 0 || after == 0 => {
+                log::warn!(
+                    "ignoring cross_axis_seam = [{at}, {before}, {after}] of the {pos} client: both lengths must be positive"
+                );
+                None
+            }
+            seam => seam,
+        };
         Self {
             ips,
             hostname,
@@ -394,6 +408,7 @@ impl From<TomlClient> for ConfigClient {
             require_crossing_modifier,
             crossing_modifier,
             cross_axis_range,
+            cross_axis_seam,
         }
     }
 }
@@ -456,6 +471,7 @@ impl From<ConfigClient> for TomlClient {
             require_crossing_modifier,
             crossing_modifier,
             cross_axis_range: client.cross_axis_range,
+            cross_axis_seam: client.cross_axis_seam,
         }
     }
 }
@@ -816,6 +832,7 @@ mod connection_mode_tests {
             require_crossing_modifier: false,
             crossing_modifier: CrossingModifier::default(),
             cross_axis_range: None,
+            cross_axis_seam: None,
         }
     }
 
@@ -936,6 +953,27 @@ mod connection_mode_tests {
         let disabled: TomlClient = back.into();
         assert_eq!(disabled.require_crossing_modifier, None);
         assert_eq!(disabled.crossing_modifier, Some(CrossingModifier::Alt));
+    }
+
+    #[test]
+    fn cross_axis_seam_parses_and_rejects_empty_sides() {
+        let parse = |text: &str| -> ConfigClient {
+            let toml: TomlClient = toml::from_str(text).expect("client");
+            toml.into()
+        };
+        let client = parse("cross_axis_seam = [900, 1080, 1600]");
+        assert_eq!(client.cross_axis_seam, Some((900, 1080, 1600)));
+        let saved = toml::to_string(&TomlClient::from(client)).expect("serialize");
+        assert_eq!(parse(&saved).cross_axis_seam, Some((900, 1080, 1600)));
+        assert_eq!(
+            parse("cross_axis_seam = [900, 0, 1600]").cross_axis_seam,
+            None
+        );
+        assert_eq!(
+            parse("cross_axis_seam = [900, 1080, 0]").cross_axis_seam,
+            None
+        );
+        assert_eq!(parse("").cross_axis_seam, None);
     }
 
     #[test]

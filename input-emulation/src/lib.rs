@@ -6,7 +6,7 @@ use std::{
 
 use input_event::{
     ClipboardEvent, Event, KeyboardEvent, PointerEvent,
-    display::{DisplayEdge, DisplayLayout},
+    display::{CrossAxisRange, DisplayEdge, DisplayLayout},
 };
 
 use crate::clipboard::ClipboardEmulation;
@@ -58,7 +58,7 @@ fn edge_warp_projection(
     layout: &DisplayLayout,
     edge: DisplayEdge,
     cross_fraction: f64,
-    range: Option<(i32, i32)>,
+    range: Option<CrossAxisRange>,
     inset: i32,
 ) -> Option<((i32, i32), (i32, i32))> {
     let bounds = layout.bounds()?;
@@ -374,7 +374,7 @@ impl InputEmulation {
         &mut self,
         edge: DisplayEdge,
         cross_fraction: f64,
-        cross_range: Option<(i32, i32)>,
+        cross_range: Option<CrossAxisRange>,
     ) -> Result<EdgeWarpOutcome, EmulationError> {
         if !self.emulation.supports_edge_warp() {
             return Ok(EdgeWarpOutcome::Unsupported);
@@ -555,7 +555,7 @@ mod display_tests {
         // External display facing the peer, laptop hanging below it.
         let layout = DisplayLayout::new([(0, 0, 1600, 900), (-320, 900, 1280, 800)]);
         assert_eq!(
-            edge_warp_projection(&layout, DisplayEdge::Right, 0.5, Some((0, 900)), 0),
+            edge_warp_projection(&layout, DisplayEdge::Right, 0.5, Some((0, 900).into()), 0),
             Some(((1599, 450), (1919, 450))),
         );
         assert_eq!(
@@ -564,7 +564,13 @@ mod display_tests {
         );
         // A range off the layout falls back to the union.
         assert_eq!(
-            edge_warp_projection(&layout, DisplayEdge::Right, 0.5, Some((2000, 3000)), 0),
+            edge_warp_projection(
+                &layout,
+                DisplayEdge::Right,
+                0.5,
+                Some((2000, 3000).into()),
+                0
+            ),
             Some(((1599, 850), (1919, 850))),
         );
     }
