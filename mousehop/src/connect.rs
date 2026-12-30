@@ -1223,6 +1223,29 @@ fn clear_session_ping_state(
 }
 
 #[cfg(test)]
+impl MousehopConnection {
+    /// Connected to one peer, whose end of the network is the returned socket.
+    pub(crate) async fn with_test_peer() -> (Self, ClientHandle, ConnectionSession, UdpSocket) {
+        let client_manager = ClientManager::default();
+        let handle = client_manager.add_client();
+        let cert = Certificate::generate_self_signed(["mousehop-test-peer".to_owned()])
+            .expect("test certificate");
+        let connection = Self::new(cert, client_manager.clone(), PrimaryCache::default());
+        let session = connection.sessions.allocate(handle);
+        let (conn, peer, addr) = tests::connected_test_conn().await;
+        let slot = ConnectionSlot {
+            handle,
+            session,
+            conn,
+        };
+        connection.conns.lock().await.insert(addr, slot);
+        client_manager.set_active_addr(handle, Some(addr));
+        client_manager.set_alive(handle, true);
+        (connection, handle, session, peer)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use input_event::{Event, KeyboardEvent, PointerEvent, display::DisplayLayout};
@@ -1235,7 +1258,7 @@ mod tests {
         Arc::new(UdpSocket::bind("127.0.0.1:0").await.expect("test socket"))
     }
 
-    async fn connected_test_conn() -> (ArcConn, UdpSocket, SocketAddr) {
+    pub(super) async fn connected_test_conn() -> (ArcConn, UdpSocket, SocketAddr) {
         let receiver = UdpSocket::bind("127.0.0.1:0")
             .await
             .expect("receiver socket");

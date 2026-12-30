@@ -14,13 +14,14 @@ use input_event::{Event, KeyboardEvent, PointerEvent, display::CrossAxisRange, s
 use local_channel::mpsc::{Receiver, Sender, channel};
 use mousehop_ipc::CrossingModifier;
 use mousehop_proto::{
-    CAP_ATOMIC_HANDOVER, CAP_TRANSACTIONAL_HANDOVER, HandoverWarpStatus,
+    CAP_ATOMIC_HANDOVER, CAP_REPEATED_BUTTONS, CAP_TRANSACTIONAL_HANDOVER, HandoverWarpStatus,
     HostInputState as ProtoHostInputState, LEAVE_HANDOVER, LEAVE_RELEASE_ONLY, ProtoEvent,
 };
 use tokio::sync::oneshot;
 use tokio::task::{JoinHandle, spawn_local};
 use tokio_util::sync::CancellationToken;
 
+use crate::confirm::Confirmations;
 use crate::connect::{ConnectionSession, MousehopConnection, MousehopConnectionEvent};
 
 pub(crate) struct Capture {
@@ -142,6 +143,7 @@ impl Capture {
             next_handover_serial: 0,
             peer_capabilities: Default::default(),
             peer_pressed_keys: Default::default(),
+            confirmations: Default::default(),
             #[cfg(target_os = "macos")]
             user_activity: Default::default(),
         };
@@ -471,17 +473,18 @@ fn is_ctrl_or_command(key: scancode::Linux) -> bool {
     )
 }
 
-fn update_peer_pressed_keys(pressed: &mut HashSet<scancode::Linux>, event: &Event) {
+/// Returns whether `event` changed the state of a key.
+fn update_peer_pressed_keys(pressed: &mut HashSet<scancode::Linux>, event: &Event) -> bool {
     let Event::Keyboard(KeyboardEvent::Key { key, state, .. }) = event else {
-        return;
+        return false;
     };
     let Ok(key) = scancode::Linux::try_from(*key) else {
-        return;
+        return false;
     };
     if *state == 0 {
-        pressed.remove(&key);
+        pressed.remove(&key)
     } else {
-        pressed.insert(key);
+        pressed.insert(key)
     }
 }
 
@@ -619,6 +622,8 @@ struct CaptureTask {
     /// Local capture state can run ahead of the wire during the Ack gate or a
     /// failed send, so release cleanup must use this wire-visible set.
     peer_pressed_keys: HashSet<scancode::Linux>,
+    /// Key and button changes that are still being repeated for the peer.
+    confirmations: Confirmations,
     #[cfg(target_os = "macos")]
     user_activity: crate::macos_power::UserActivity,
 }
@@ -830,6 +835,45 @@ impl CaptureTask {
             .is_some_and(|(peer, generation, _)| peer == handle && generation == session)
     }
 
+    /// `event` is on its way: remember what the peer holds now, and tell a
+    /// change of it again later in case the datagram gets lost.
+    fn note_sent_input(
+        &mut self,
+        handle: CaptureHandle,
+        session: ConnectionSession,
+        event: &Event,
+    ) {
+        let repeat = update_peer_pressed_keys(&mut self.peer_pressed_keys, event)
+            || matches!(event, Event::Pointer(PointerEvent::Button { .. }))
+                && self
+                    .peer_capabilities
+                    .get(&(handle, session))
+                    .is_some_and(|capabilities| capabilities & CAP_REPEATED_BUTTONS != 0);
+        if repeat {
+            self.confirmations.sent(event, Instant::now());
+        }
+    }
+
+    /// Returns `false` when the peer cannot be reached any more.
+    async fn repeat_due_input(&mut self) -> bool {
+        let due = self.confirmations.take_due(Instant::now());
+        let (State::Sending, Some(handle), Some(session)) =
+            (self.state, self.active_client, self.active_session)
+        else {
+            self.confirmations.clear();
+            return true;
+        };
+        for event in due {
+            let event = self.scoped_input(event);
+            if let Err(e) = self.conn.send_on_session(event, handle, session).await {
+                log::warn!("releasing capture: {e}");
+                self.clear_failed_session(handle, session);
+                return false;
+            }
+        }
+        true
+    }
+
     async fn flush_pending_input(
         &mut self,
         handle: CaptureHandle,
@@ -840,7 +884,7 @@ impl CaptureTask {
         {
             let wire_event = self.scoped_input(event.clone());
             match self.conn.send_on_session(wire_event, handle, session).await {
-                Ok(()) => update_peer_pressed_keys(&mut self.peer_pressed_keys, &event),
+                Ok(()) => self.note_sent_input(handle, session, &event),
                 Err(e) => {
                     self.command_ctrl_mapper = mapper_before;
                     log::warn!("failed to flush input queued before Ack for client {handle}: {e}");
@@ -1105,7 +1149,15 @@ impl CaptureTask {
         handover_retry_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
+            let repeat_at = self.confirmations.next_due();
             tokio::select! {
+                _ = tokio::time::sleep_until(repeat_at.unwrap_or_else(Instant::now).into()),
+                    if repeat_at.is_some() =>
+                {
+                    if !self.repeat_due_input().await {
+                        capture.release().await?;
+                    }
+                },
                 _ = user_activity_tick.tick() => self.pulse_user_activity(),
                 _ = lock_recovery_tick.tick() => {
                     let _ = self.retry_lock_recovery().await;
@@ -1698,6 +1750,7 @@ impl CaptureTask {
             }
             self.start_user_activity();
             self.state = State::WaitingForAck;
+            self.confirmations.clear();
             self.pending_input.clear();
             self.pending_handover = None;
             if !self.peer_pressed_keys.is_empty() {
@@ -1850,7 +1903,7 @@ impl CaptureTask {
             return Ok(());
         }
         if let Some(event) = sent_input {
-            update_peer_pressed_keys(&mut self.peer_pressed_keys, &event);
+            self.note_sent_input(handle, session, &event);
         }
 
         // Legacy compatibility only: atomic peers already received this
@@ -1979,6 +2032,7 @@ impl CaptureTask {
         self.pending_leaves
             .retain(|_, pending| pending.handle != handle || pending.session != session);
         self.state = State::WaitingForAck;
+        self.confirmations.clear();
         self.peer_pressed_keys.clear();
         self.command_ctrl_mapper.reset(false);
         true
@@ -2023,6 +2077,7 @@ impl CaptureTask {
 
     async fn notify_peer_of_leave(&mut self) {
         self.stop_user_activity();
+        self.confirmations.clear();
         self.pending_input.clear();
         self.pending_handover = None;
         self.pending_cross = None;
@@ -2234,9 +2289,56 @@ mod command_ctrl_tests {
             next_handover_serial: 0,
             peer_capabilities: Default::default(),
             peer_pressed_keys: Default::default(),
+            confirmations: Default::default(),
             #[cfg(target_os = "macos")]
             user_activity: Default::default(),
         }
+    }
+
+    #[tokio::test]
+    async fn a_lost_key_up_or_click_reaches_the_peer_a_moment_later() {
+        let (conn, handle, session, peer) = MousehopConnection::with_test_peer().await;
+        let mut task = capture_task(Some(handle));
+        let (_requests, request_rx) = channel();
+        task.request_rx = request_rx;
+        task.conn = conn;
+        task.active_session = Some(session);
+        task.active_handover_serial = Some(5);
+        task.state = State::Sending;
+        task.peer_capabilities
+            .insert((handle, session), CAP_REPEATED_BUTTONS);
+        task.peer_pressed_keys.insert(scancode::Linux::KeyA);
+        let click = Event::Pointer(PointerEvent::Button {
+            time: 0,
+            button: 0x110,
+            state: 0,
+        });
+        // Noted as sent, but the network lost both.
+        let lost = [key(scancode::Linux::KeyA, 0), click];
+        for event in &lost {
+            task.note_sent_input(handle, session, event);
+        }
+
+        let mut capture = InputCapture::new(Some(input_capture::Backend::Dummy))
+            .await
+            .expect("dummy capture");
+        let arrived = async {
+            let mut arrived = Vec::new();
+            while arrived.len() < lost.len() {
+                let mut bytes = [0u8; mousehop_proto::MAX_EVENT_SIZE];
+                let n = peer.recv(&mut bytes).await.expect("receive datagram");
+                arrived.push(mousehop_proto::decode_fixed_event(&bytes[..n]).expect("decode"));
+            }
+            arrived
+        };
+        let arrived = tokio::select! {
+            result = task.do_capture_session(&mut capture) => panic!("session ended: {result:?}"),
+            arrived = tokio::time::timeout(Duration::from_secs(1), arrived) => {
+                arrived.expect("nothing was sent again")
+            }
+        };
+        let expected = lost.map(|event| ProtoEvent::HandoverInput { serial: 5, event });
+        assert_eq!(format!("{arrived:?}"), format!("{expected:?}"));
     }
 
     fn key(key: scancode::Linux, state: u8) -> Event {
@@ -2775,17 +2877,22 @@ mod command_ctrl_tests {
     #[test]
     fn wire_pressed_state_survives_a_failed_key_up() {
         let mut pressed = HashSet::new();
-        update_peer_pressed_keys(&mut pressed, &key(KeyA, 1));
+        assert!(update_peer_pressed_keys(&mut pressed, &key(KeyA, 1)));
         assert!(pressed.contains(&KeyA));
+        // auto-repeat is no change
+        assert!(!update_peer_pressed_keys(&mut pressed, &key(KeyA, 1)));
 
         // A failed send does not call update_peer_pressed_keys, so cleanup
         // still knows the peer is owed an up even though local capture has
         // already observed the physical release.
         assert!(pressed.contains(&KeyA));
-        update_peer_pressed_keys(&mut pressed, &key(KeyA, 0));
+        assert!(update_peer_pressed_keys(&mut pressed, &key(KeyA, 0)));
         assert!(pressed.is_empty());
 
-        update_peer_pressed_keys(&mut pressed, &modifiers(CONTROL_MASK));
+        assert!(!update_peer_pressed_keys(
+            &mut pressed,
+            &modifiers(CONTROL_MASK)
+        ));
         assert!(pressed.is_empty());
     }
 

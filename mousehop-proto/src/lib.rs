@@ -72,8 +72,13 @@ pub const CAP_ATOMIC_HANDOVER: u32 = 1 << 0;
 /// was actually applied.
 pub const CAP_TRANSACTIONAL_HANDOVER: u32 = 1 << 1;
 
+/// Peer ignores a button state that it already knows, so a sender may repeat
+/// button events to make up for lost datagrams. (Every version does so for keys.)
+pub const CAP_REPEATED_BUTTONS: u32 = 1 << 2;
+
 /// Capabilities implemented completely by this protocol build.
-pub const PROTOCOL_CAPABILITIES: u32 = CAP_ATOMIC_HANDOVER | CAP_TRANSACTIONAL_HANDOVER;
+pub const PROTOCOL_CAPABILITIES: u32 =
+    CAP_ATOMIC_HANDOVER | CAP_TRANSACTIONAL_HANDOVER | CAP_REPEATED_BUTTONS;
 
 /// error type for protocol violations
 #[derive(Debug, Error)]

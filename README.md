@@ -39,6 +39,12 @@ Focus lies on performance, ease of use and a maintainable implementation that ca
 Mousehop encrypts all network traffic using the DTLS implementation provided by [WebRTC.rs](https://github.com/webrtc-rs/webrtc).
 There are currently no mitigations in place for timing side-channel attacks.
 
+## Unreliable networks
+
+Input is sent in UDP packets, and Wi-Fi loses some of them. Mousehop therefore sends every key and mouse button change again
+several times within 0.6 seconds, so that a lost packet does not leave a key stuck and rarely costs a letter. The receiver ignores what it already knows.
+The sending side has to be up to date for this; mouse buttons are only sent again when the receiving side is as well.
+
 ## OS Support
 
 Most current desktop environments and operating systems are fully supported, this includes

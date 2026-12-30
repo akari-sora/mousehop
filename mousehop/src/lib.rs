@@ -2,6 +2,7 @@ mod capture;
 pub mod capture_test;
 pub mod client;
 pub mod config;
+mod confirm;
 mod connect;
 mod crypto;
 #[cfg(all(unix, not(target_os = "macos")))]
