@@ -439,7 +439,11 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
         let entry_point = display_util::clamp_to_display_bounds(displays, prev_pos, curr_pos);
         (entry_point, display_util::normalize(displays, entry_point))
     });
-    ENTRY_POINT.replace(entry_point);
+    /* The crossing event itself is swallowed (see mouse_proc), so the
+     * cursor stays where it was. Had Windows moved it, it could rest on
+     * another display next to a step, and every motion measured from
+     * here would be off by that distance. */
+    ENTRY_POINT.replace(prev_pos);
 
     /* notify main thread. This runs inside the WH_MOUSE_LL hook
      * proc, so it must not block: a blocked low-level hook freezes
@@ -474,6 +478,10 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
 
     /* no client was active */
     if !active {
+        /* this event was the crossing */
+        if ACTIVE_CLIENT.get().is_some() {
+            return LRESULT(1);
+        }
         return CallNextHookEx(None, ncode, wparam, lparam);
     }
 

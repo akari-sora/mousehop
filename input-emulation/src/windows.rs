@@ -174,8 +174,14 @@ impl Emulation for WindowsEmulation {
     /// all monitors is moved by Windows to whichever monitor is closest.
     fn display_layout(&mut self) -> Option<DisplayLayout> {
         let layout = monitor_layout();
-        self.virtual_screen_origin.set(Some(layout.origin()?));
-        Some(layout)
+        if let Some(origin) = layout.origin() {
+            self.virtual_screen_origin.set(Some(origin));
+            return Some(layout);
+        }
+        log::warn!("could not list the monitors, using the box around them");
+        let (width, height) = self.display_bounds()?;
+        let (x, y) = virtual_screen_origin();
+        Some(DisplayLayout::new([(x, y, width, height)]))
     }
 
     fn supports_edge_warp(&self) -> bool {
