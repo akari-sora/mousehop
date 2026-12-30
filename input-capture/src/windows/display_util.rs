@@ -1,6 +1,7 @@
+use input_event::display::DisplayLayout;
 use windows::Win32::Foundation::RECT;
 
-use crate::Position;
+use crate::{Position, normalize_cursor_in_layout};
 
 fn is_within_dp_region(point: (i32, i32), display: &RECT) -> bool {
     [
@@ -99,6 +100,20 @@ pub(crate) fn clamp_to_display_bounds(
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
 
+/// `point` as a fraction of the box around all displays, which is what a
+/// peer needs to place its cursor at the corresponding height or width.
+pub(crate) fn normalize(displays: &[RECT], point: (i32, i32)) -> Option<(f32, f32)> {
+    let layout = DisplayLayout::new(displays.iter().map(|d| {
+        (
+            d.left,
+            d.top,
+            d.right.saturating_sub(d.left).max(0) as u32,
+            d.bottom.saturating_sub(d.top).max(0) as u32,
+        )
+    }));
+    normalize_cursor_in_layout(&layout, point)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -164,6 +179,16 @@ mod tests {
             entered_barrier((400, 3), (398, -4), &displays),
             Some(Position::Top)
         );
+    }
+
+    #[test]
+    fn crossing_point_is_measured_over_all_displays() {
+        let displays = stacked();
+        let (_, top) = normalize(&displays, (982, -1080)).unwrap();
+        let (_, seam) = normalize(&displays, (0, 0)).unwrap();
+        assert_eq!(top, 0.0);
+        assert!((seam - 1080.0 / 2680.0).abs() < 1e-6);
+        assert_eq!(normalize(&[], (0, 0)), None);
     }
 
     #[test]

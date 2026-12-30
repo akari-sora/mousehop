@@ -1,7 +1,7 @@
 use super::error::{EmulationError, WindowsEmulationCreationError};
 use input_event::{
     BTN_BACK, BTN_FORWARD, BTN_LEFT, BTN_MIDDLE, BTN_RIGHT, Event, KeyboardEvent, PointerEvent,
-    scancode,
+    display::DisplayLayout, scancode,
 };
 
 use async_trait::async_trait;
@@ -10,6 +10,8 @@ use std::ffi::c_void;
 use std::ops::BitOrAssign;
 use std::time::Duration;
 use tokio::task::AbortHandle;
+use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE,
     MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN,
@@ -19,11 +21,15 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT_0, KEYEVENTF_EXTENDEDKEY, MOUSEEVENTF_XDOWN, MOUSEEVENTF_XUP, SendInput,
 };
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     GetSystemMetrics, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     SPI_GETKEYBOARDDELAY, SPI_GETKEYBOARDSPEED, SYSTEM_PARAMETERS_INFO_ACTION,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SetCursorPos, SystemParametersInfoW, XBUTTON1, XBUTTON2,
 };
+use windows::core::BOOL;
 
 use super::{Emulation, EmulationHandle};
 
@@ -149,12 +155,12 @@ impl Emulation for WindowsEmulation {
         // model that uses the union of all displays. Also the sole
         // refresh point of `virtual_screen_origin` — see the field
         // docs.
-        let (w, h) = unsafe {
+        let (w, h) = in_pixels(|| unsafe {
             (
                 GetSystemMetrics(SM_CXVIRTUALSCREEN),
                 GetSystemMetrics(SM_CYVIRTUALSCREEN),
             )
-        };
+        });
         if w <= 0 || h <= 0 {
             return None;
         }
@@ -163,8 +169,29 @@ impl Emulation for WindowsEmulation {
         Some((w as u32, h as u32))
     }
 
+    /// Every monitor on its own, so that an edge warp follows the outline of
+    /// a stepped arrangement. A target in the empty corner of the box around
+    /// all monitors is moved by Windows to whichever monitor is closest.
+    fn display_layout(&mut self) -> Option<DisplayLayout> {
+        let layout = monitor_layout();
+        self.virtual_screen_origin.set(Some(layout.origin()?));
+        Some(layout)
+    }
+
     fn supports_edge_warp(&self) -> bool {
         true
+    }
+
+    async fn warp_cursor_in_layout(
+        &mut self,
+        x: i32,
+        y: i32,
+        layout: &DisplayLayout,
+    ) -> Result<(), EmulationError> {
+        let origin = layout.origin().unwrap_or_else(virtual_screen_origin);
+        let (screen_x, screen_y) = union_to_screen(origin, x, y);
+        let _ = in_pixels(|| unsafe { SetCursorPos(screen_x, screen_y) });
+        Ok(())
     }
 
     async fn warp_cursor(&mut self, x: i32, y: i32) -> Result<(), EmulationError> {
@@ -176,11 +203,46 @@ impl Emulation for WindowsEmulation {
             .get()
             .unwrap_or_else(virtual_screen_origin);
         let (screen_x, screen_y) = union_to_screen(origin, x, y);
-        unsafe {
-            let _ = SetCursorPos(screen_x, screen_y);
-        }
+        let _ = in_pixels(|| unsafe { SetCursorPos(screen_x, screen_y) });
         Ok(())
     }
+}
+
+/// All monitors, in the coordinates `SetCursorPos` takes. Empty when they
+/// cannot be listed.
+fn monitor_layout() -> DisplayLayout {
+    unsafe extern "system" fn collect(
+        _monitor: HMONITOR,
+        _hdc: HDC,
+        rect: *mut RECT,
+        rects: LPARAM,
+    ) -> BOOL {
+        // SAFETY: `rects` is the vector passed below, which outlives the
+        // enumeration; Windows passes a valid rectangle.
+        unsafe { (*(rects.0 as *mut Vec<RECT>)).push(*rect) };
+        true.into()
+    }
+
+    let mut rects: Vec<RECT> = Vec::new();
+    let complete = in_pixels(|| unsafe {
+        EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut rects as *mut Vec<RECT> as isize),
+        )
+    });
+    if !complete.as_bool() {
+        rects.clear();
+    }
+    DisplayLayout::new(rects.iter().map(|r| {
+        (
+            r.left,
+            r.top,
+            r.right.saturating_sub(r.left).max(0) as u32,
+            r.bottom.saturating_sub(r.top).max(0) as u32,
+        )
+    }))
 }
 
 /// Top-left corner of the virtual screen in absolute screen
@@ -188,12 +250,31 @@ impl Emulation for WindowsEmulation {
 /// with a display left of or above the primary — the primary always
 /// starts at (0, 0), so the union extends into negative space.
 fn virtual_screen_origin() -> (i32, i32) {
-    unsafe {
+    in_pixels(|| unsafe {
         (
             GetSystemMetrics(SM_XVIRTUALSCREEN),
             GetSystemMetrics(SM_YVIRTUALSCREEN),
         )
+    })
+}
+
+/// Runs `f` with this thread working in real pixels, the coordinates the
+/// capture side reports. Otherwise Windows scales monitor rectangles and
+/// cursor targets on every monitor whose zoom differs from the primary's,
+/// and a warp ends up somewhere else on that monitor.
+fn in_pixels<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(DPI_AWARENESS_CONTEXT);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if !self.0.0.is_null() {
+                unsafe { SetThreadDpiAwarenessContext(self.0) };
+            }
+        }
     }
+    let _restore = Restore(unsafe {
+        SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)
+    });
+    f()
 }
 
 /// Convert a union-relative warp target into absolute screen

@@ -435,8 +435,9 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
 
     /* update active client and entry point */
     ACTIVE_CLIENT.replace(Some(pos));
-    let entry_point = DISPLAYS.with_borrow(|(displays, _)| {
-        display_util::clamp_to_display_bounds(displays, prev_pos, curr_pos)
+    let (entry_point, normalized_cursor) = DISPLAYS.with_borrow(|(displays, _)| {
+        let entry_point = display_util::clamp_to_display_bounds(displays, prev_pos, curr_pos);
+        (entry_point, display_util::normalize(displays, entry_point))
     });
     ENTRY_POINT.replace(entry_point);
 
@@ -452,8 +453,8 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     if let Err(e) = try_send_event(
         active,
         CaptureEvent::Begin {
-            cursor: None,
-            normalized_cursor: None,
+            cursor: Some(entry_point),
+            normalized_cursor,
         },
     ) {
         log::error!("forwarding channel full — dropped capture-begin event: {e}");
