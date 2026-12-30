@@ -473,6 +473,7 @@ impl State {
             keyboard,
             modifiers: Arc::new(Mutex::new(ModifierState::default())),
             pressed_buttons: Mutex::new(HashSet::new()),
+            pressed_keys: Mutex::new(HashSet::new()),
             swap_alt_super: swap_alt_super_enabled(),
         };
 
@@ -626,9 +627,12 @@ struct VirtualInput {
     pointer: Vp,
     keyboard: Vk,
     modifiers: Arc<Mutex<ModifierState>>,
-    /// Buttons currently held down. Destroying a pointer used to release
-    /// them; a pointer that is kept has to do it itself.
+    /// Buttons and keys (as sent to the compositor) currently held down.
+    /// Destroying a device used to release them; a device that is kept has
+    /// to do it itself. `release_keys` alone is not enough: `consume` drops
+    /// its key-ups while the Wayland socket is backed up.
     pressed_buttons: Mutex<HashSet<u32>>,
+    pressed_keys: Mutex<HashSet<u32>>,
     /// MOUSEHOP_SWAP_ALT_SUPER=1: swap Alt and Super in keys and modifier masks arriving from peers
     /// (for a sender whose OS already swaps them, e.g. macOS Modifier Keys with a PC keyboard).
     swap_alt_super: bool,
@@ -670,23 +674,37 @@ fn swap_alt_super_mask(mask: u32) -> u32 {
     out
 }
 
-/// Remember which buttons are held; anything but 0 (released) is a press.
-fn track_button(buttons: &mut HashSet<u32>, button: u32, state: u32) {
+/// Remember which buttons or keys are held; anything but 0 (released) is a
+/// press.
+fn track_held(held: &mut HashSet<u32>, code: u32, state: u32) {
     if state == 0 {
-        buttons.remove(&button);
+        held.remove(&code);
     } else {
-        buttons.insert(button);
+        held.insert(code);
     }
+}
+
+/// Milliseconds since the epoch, truncated to the width of a Wayland time.
+fn now_ms() -> u32 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u32
 }
 
 impl VirtualInput {
     /// Return the devices to a neutral state before another peer uses them.
-    /// Keys and modifiers were already released through `release_keys`.
     fn reset(&self) {
+        let now = now_ms();
         if let Ok(mut buttons) = self.pressed_buttons.lock() {
             for button in buttons.drain() {
-                self.pointer.button(0, button, ButtonState::Released);
+                self.pointer.button(now, button, ButtonState::Released);
                 self.pointer.frame();
+            }
+        }
+        if let Ok(mut keys) = self.pressed_keys.lock() {
+            for key in keys.drain() {
+                self.keyboard.key(now, key, 0);
             }
         }
         if let Ok(mut modifiers) = self.modifiers.lock() {
@@ -696,10 +714,7 @@ impl VirtualInput {
     }
 
     fn consume_event(&self, event: Event) -> Result<(), ()> {
-        let now: u32 = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u32;
+        let now = now_ms();
 
         match event {
             Event::Pointer(e) => {
@@ -711,7 +726,7 @@ impl VirtualInput {
                         state,
                     } => {
                         if let Ok(mut buttons) = self.pressed_buttons.lock() {
-                            track_button(&mut buttons, button, state);
+                            track_held(&mut buttons, button, state);
                         }
                         let state: ButtonState = state.try_into()?;
                         self.pointer.button(time, button, state);
@@ -748,6 +763,9 @@ impl VirtualInput {
                     } else {
                         key
                     };
+                    if let Ok(mut keys) = self.pressed_keys.lock() {
+                        track_held(&mut keys, key, state as u32);
+                    }
                     self.keyboard.key(time, key, state as u32);
                     if let Ok(mut mods) = self.modifiers.lock() {
                         if mods.update_by_key_event(key, state) {
@@ -1042,7 +1060,7 @@ impl ModifierState {
 mod tests {
     use super::{
         DisplayGeometry, ModifierState, OutputInfo, PendingOutputInfo, XMods, display_geometry,
-        swap_alt_super_key, swap_alt_super_mask, track_button,
+        swap_alt_super_key, swap_alt_super_mask, track_held,
     };
     use input_event::{KeyboardEvent, scancode::Linux};
     use std::collections::HashSet;
@@ -1052,12 +1070,12 @@ mod tests {
     }
 
     #[test]
-    fn held_buttons_are_the_ones_pressed_and_not_released() {
+    fn held_codes_are_the_ones_pressed_and_not_released() {
         let mut held = HashSet::new();
-        track_button(&mut held, 272, 1);
-        track_button(&mut held, 273, 1);
-        track_button(&mut held, 272, 0);
-        track_button(&mut held, 274, 0);
+        track_held(&mut held, 272, 1);
+        track_held(&mut held, 273, 1);
+        track_held(&mut held, 272, 0);
+        track_held(&mut held, 274, 0);
         assert_eq!(held, HashSet::from([273]));
     }
 
