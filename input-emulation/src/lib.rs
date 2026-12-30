@@ -8,8 +8,10 @@ use input_event::{
     ClipboardEvent, Event, KeyboardEvent, PointerEvent,
     display::{CrossAxisRange, DisplayEdge, DisplayLayout},
 };
+use std::time::Instant;
 
 use crate::clipboard::ClipboardEmulation;
+use crate::held::{Heard, Held};
 
 pub use self::error::{EmulationCreationError, EmulationError, InputEmulationError};
 
@@ -37,6 +39,7 @@ pub mod clipboard;
 /// fallback input emulation (logs events)
 mod dummy;
 mod error;
+mod held;
 
 pub type EmulationHandle = u64;
 
@@ -147,6 +150,10 @@ pub struct InputEmulation {
     handles: HashSet<EmulationHandle>,
     pressed_keys: HashMap<EmulationHandle, HashSet<u32>>,
     pressed_buttons: HashMap<EmulationHandle, HashSet<u32>>,
+    /// The pressed keys that their peer has to confirm.
+    held_keys: HashMap<(EmulationHandle, u32), Held>,
+    /// The peers that confirm their keys.
+    heard: HashMap<EmulationHandle, Heard>,
     /// Per-handle receive-side post-processing. Populated by the
     /// upper layer before each event is consumed; missing entries
     /// resolve to `ReceivePostProcessing::default()` (passthrough).
@@ -187,6 +194,8 @@ impl InputEmulation {
             handles: HashSet::new(),
             pressed_keys: HashMap::new(),
             pressed_buttons: HashMap::new(),
+            held_keys: HashMap::new(),
+            heard: HashMap::new(),
             post_processing: HashMap::new(),
             clipboard,
         })
@@ -302,7 +311,13 @@ impl InputEmulation {
         match event {
             Event::Keyboard(KeyboardEvent::Key { key, state, .. }) => {
                 // prevent double pressed / released keys
-                if self.update_pressed_keys(handle, key, state) {
+                let changed = self.update_pressed_keys(handle, key, state);
+                let let_go = state == 0
+                    && self
+                        .held_keys
+                        .remove(&(handle, key))
+                        .is_some_and(|held| held.is_paused());
+                if changed && !let_go {
                     self.emulation.consume(event, handle).await?;
                 }
                 Ok(())
@@ -351,6 +366,7 @@ impl InputEmulation {
         if self.handles.remove(&handle) {
             self.pressed_keys.remove(&handle);
             self.pressed_buttons.remove(&handle);
+            self.heard.remove(&handle);
             self.post_processing.remove(&handle);
             self.emulation.destroy(handle).await
         }
@@ -419,12 +435,14 @@ impl InputEmulation {
         if let Some(keys) = self.pressed_keys.get_mut(&handle) {
             let keys = keys.drain().collect::<Vec<_>>();
             for key in keys {
-                let event = Event::Keyboard(KeyboardEvent::Key {
-                    time: 0,
-                    key,
-                    state: 0,
-                });
-                self.emulation.consume(event, handle).await?;
+                if self
+                    .held_keys
+                    .remove(&(handle, key))
+                    .is_some_and(|held| held.is_paused())
+                {
+                    continue;
+                }
+                self.emulation.consume(key_event(key, 0), handle).await?;
                 if let Ok(key) = input_event::scancode::Linux::try_from(key) {
                     log::warn!("releasing stuck key: {key:?}");
                 }
@@ -453,6 +471,64 @@ impl InputEmulation {
         Ok(())
     }
 
+    /// Like [`Self::consume`], for a peer that confirms the keys it holds
+    /// (`CAP_CONFIRMED_KEYS`), by sending their key-down again.
+    pub async fn consume_confirmed(
+        &mut self,
+        event: Event,
+        handle: EmulationHandle,
+        now: Instant,
+    ) -> Result<(), EmulationError> {
+        let heard = self.heard.entry(handle).or_insert(Heard::new(now));
+        if heard.hear(now) {
+            self.held_keys.retain(|&(peer, key), held| {
+                let gone = peer == handle && held.is_gone(now);
+                if gone {
+                    if let Some(pressed) = self.pressed_keys.get_mut(&handle) {
+                        pressed.remove(&key);
+                    }
+                }
+                !gone
+            });
+        }
+        if let Event::Keyboard(KeyboardEvent::Key {
+            key, state: 1.., ..
+        }) = event
+        {
+            if let Some(held) = self.held_keys.get_mut(&(handle, key)) {
+                if held.confirm(now) {
+                    self.emulation.consume(event, handle).await?;
+                }
+                return Ok(());
+            }
+            if can_repeat(key) {
+                self.held_keys.insert((handle, key), Held::new(now));
+            }
+        }
+        self.consume(event, handle).await
+    }
+
+    /// When a held key counts as no longer confirmed.
+    pub fn next_unconfirmed(&self) -> Option<Instant> {
+        self.held_keys.values().filter_map(Held::deadline).min()
+    }
+
+    /// Lets go of the keys that are not confirmed any more, so that the
+    /// system stops repeating them. Returns how many.
+    pub async fn release_unconfirmed(&mut self, now: Instant) -> Result<usize, EmulationError> {
+        let mut keys = Vec::new();
+        for (&id, held) in &mut self.held_keys {
+            if held.deadline().is_some_and(|deadline| deadline <= now) {
+                held.pause();
+                keys.push(id);
+            }
+        }
+        for &(handle, key) in &keys {
+            self.emulation.consume(key_event(key, 0), handle).await?;
+        }
+        Ok(keys.len())
+    }
+
     pub fn has_pressed_keys(&self, handle: EmulationHandle) -> bool {
         self.pressed_keys
             .get(&handle)
@@ -474,6 +550,36 @@ impl InputEmulation {
             pressed_keys.insert(key)
         }
     }
+}
+
+fn key_event(key: u32, state: u8) -> Event {
+    Event::Keyboard(KeyboardEvent::Key {
+        time: 0,
+        key,
+        state,
+    })
+}
+
+/// Modifiers and locks do not repeat, and letting go of one can trigger
+/// something. A key that is not in the list is never confirmed.
+fn can_repeat(key: u32) -> bool {
+    use input_event::scancode::Linux::{self, *};
+    Linux::try_from(key).is_ok_and(|key| {
+        !matches!(
+            key,
+            KeyLeftShift
+                | KeyRightShift
+                | KeyLeftCtrl
+                | KeyRightCtrl
+                | KeyLeftAlt
+                | KeyRightalt
+                | KeyLeftMeta
+                | KeyRightmeta
+                | KeyCapsLock
+                | KeyNumlock
+                | KeyScrollLock
+        )
+    })
 }
 
 #[async_trait]
@@ -554,6 +660,7 @@ trait Emulation: Send {
 mod repeated_input_tests {
     use super::*;
     use std::sync::{Arc, Mutex};
+    use std::time::Duration;
 
     /// Writes down what reaches the system.
     struct Recorder(Arc<Mutex<Vec<String>>>);
@@ -599,18 +706,135 @@ mod repeated_input_tests {
         })
     }
 
-    #[tokio::test]
-    async fn repeats_are_ignored_and_whatever_is_left_down_is_released() {
+    async fn emulation() -> (InputEmulation, Arc<Mutex<Vec<String>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let mut emulation = InputEmulation {
             emulation: Box::new(Recorder(seen.clone())),
             handles: HashSet::new(),
             pressed_keys: HashMap::new(),
             pressed_buttons: HashMap::new(),
+            held_keys: HashMap::new(),
+            heard: HashMap::new(),
             post_processing: HashMap::new(),
             clipboard: None,
         };
         emulation.create(1).await;
+        (emulation, seen)
+    }
+
+    /// Plays `(milliseconds, event)` like a peer that confirms its keys, lets
+    /// time pass until `end`, and returns what the system got to see and when.
+    async fn play(events: &[(u64, Event)], end: u64) -> Vec<String> {
+        let (mut emulation, seen) = emulation().await;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut log = Vec::new();
+        let mut events = events.iter().peekable();
+        for ms in 0..=end {
+            while let Some((_, event)) = events.next_if(|(when, _)| *when <= ms) {
+                let event = event.clone();
+                emulation.consume_confirmed(event, 1, at(ms)).await.unwrap();
+            }
+            if emulation
+                .next_unconfirmed()
+                .is_some_and(|when| when <= at(ms))
+            {
+                emulation.release_unconfirmed(at(ms)).await.unwrap();
+            }
+            log.extend(seen.lock().unwrap().drain(..).map(|e| format!("{ms}: {e}")));
+        }
+        emulation.release_keys(1).await.unwrap();
+        log.extend(seen.lock().unwrap().drain(..).map(|e| format!("end: {e}")));
+        log
+    }
+
+    fn held(from: u64, to: u64) -> impl Iterator<Item = (u64, Event)> {
+        (from..to).step_by(50).map(|ms| (ms, key(32, 1)))
+    }
+
+    #[tokio::test]
+    async fn a_confirmed_key_stays_down() {
+        let mut events: Vec<_> = held(0, 3000).collect();
+        events.push((3000, key(32, 0)));
+        assert_eq!(play(&events, 4000).await, ["0: key 32 1", "3000: key 32 0"]);
+    }
+
+    #[tokio::test]
+    async fn a_key_up_that_is_stuck_in_the_network_types_one_letter() {
+        // 600 ms of the network arrive at once
+        let mut events = vec![(0, key(32, 1)), (40, key(32, 1))];
+        events.extend([700; 4].map(|ms| (ms, key(32, 1))));
+        events.extend([701; 6].map(|ms| (ms, key(32, 0))));
+        events.extend([(900, key(32, 1)), (950, key(32, 0))]);
+        let expected = [
+            "0: key 32 1",
+            "220: key 32 0",
+            "900: key 32 1",
+            "950: key 32 0",
+        ];
+        assert_eq!(play(&events, 1500).await, expected);
+    }
+
+    #[tokio::test]
+    async fn however_long_the_network_stalls_it_types_one_letter() {
+        for stall in [200, 700, 1500, 5000] {
+            let mut events = vec![(0, key(32, 1))];
+            events.extend([stall; 9].map(|ms| (ms, key(32, 1))));
+            events.extend([stall + 1; 6].map(|ms| (ms, key(32, 0))));
+            let seen = play(&events, stall + 1000).await;
+            assert_eq!(seen, ["0: key 32 1", "180: key 32 0"], "{stall} ms");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_up_that_is_lost_for_good_types_one_letter() {
+        // Only the pointer moves on; later the same key is typed again.
+        let mut events = vec![(0, key(32, 1)), (40, key(32, 1))];
+        events.extend((50..2000).step_by(8).map(|ms| {
+            let (time, dx, dy) = (0, 1., 0.);
+            (ms, Event::Pointer(PointerEvent::Motion { time, dx, dy }))
+        }));
+        events.extend(held(2000, 2300));
+        events.push((2300, key(32, 0)));
+        let expected = [
+            "0: key 32 1",
+            "220: key 32 0",
+            "2000: key 32 1",
+            "2300: key 32 0",
+        ];
+        assert_eq!(play(&events, 3000).await, expected);
+    }
+
+    #[tokio::test]
+    async fn a_key_that_is_really_held_goes_on_after_a_stall() {
+        let events: Vec<_> = held(0, 500).chain(held(1000, 1500)).collect();
+        let expected = [
+            "0: key 32 1",
+            "630: key 32 0",
+            "1100: key 32 1",
+            "1630: key 32 0",
+        ];
+        assert_eq!(play(&events, 2000).await, expected);
+    }
+
+    #[tokio::test]
+    async fn modifiers_and_unknown_keys_are_never_let_go() {
+        let shift = input_event::scancode::Linux::KeyLeftShift as u32;
+        let events = [(0, key(shift, 1)), (0, key(60000, 1))];
+        let mut seen = play(&events, 2000).await;
+        seen[2..].sort();
+        let expected = [
+            format!("0: key {shift} 1"),
+            "0: key 60000 1".into(),
+            format!("end: key {shift} 0"),
+            "end: key 60000 0".into(),
+        ];
+        assert_eq!(seen, expected);
+    }
+
+    #[tokio::test]
+    async fn repeats_are_ignored_and_whatever_is_left_down_is_released() {
+        let (mut emulation, seen) = emulation().await;
         for event in [
             key(32, 1),
             key(32, 1),

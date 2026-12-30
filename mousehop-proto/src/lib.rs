@@ -76,9 +76,13 @@ pub const CAP_TRANSACTIONAL_HANDOVER: u32 = 1 << 1;
 /// button events to make up for lost datagrams. (Every version does so for keys.)
 pub const CAP_REPEATED_BUTTONS: u32 = 1 << 2;
 
+/// Peer sends the key-down of every held key again at least every 50 ms, so a
+/// receiver that hears nothing can tell a held key from a stalled network.
+pub const CAP_CONFIRMED_KEYS: u32 = 1 << 3;
+
 /// Capabilities implemented completely by this protocol build.
 pub const PROTOCOL_CAPABILITIES: u32 =
-    CAP_ATOMIC_HANDOVER | CAP_TRANSACTIONAL_HANDOVER | CAP_REPEATED_BUTTONS;
+    CAP_ATOMIC_HANDOVER | CAP_TRANSACTIONAL_HANDOVER | CAP_REPEATED_BUTTONS | CAP_CONFIRMED_KEYS;
 
 /// error type for protocol violations
 #[derive(Debug, Error)]

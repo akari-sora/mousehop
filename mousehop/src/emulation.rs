@@ -11,8 +11,8 @@ use input_event::{
 use local_channel::mpsc::{Receiver, Sender, channel};
 use mousehop_ipc::IncomingPeerConfig;
 use mousehop_proto::{
-    CAP_TRANSACTIONAL_HANDOVER, HandoverWarpStatus, HostInputState, LEAVE_HANDOVER,
-    LEAVE_RELEASE_ONLY, Position, ProtoEvent,
+    CAP_CONFIRMED_KEYS, CAP_TRANSACTIONAL_HANDOVER, HandoverWarpStatus, HostInputState,
+    LEAVE_HANDOVER, LEAVE_RELEASE_ONLY, Position, ProtoEvent,
 };
 use std::{
     cell::{Cell, RefCell},
@@ -32,6 +32,16 @@ fn to_pp(peer: &IncomingPeerConfig) -> ReceivePostProcessing {
         natural_scroll: peer.natural_scroll,
         mouse_sensitivity: peer.mouse_sensitivity,
     }
+}
+
+fn confirms_keys(
+    peer_capabilities: &HashMap<(SocketAddr, ListenerSession), u32>,
+    addr: SocketAddr,
+    session: ListenerSession,
+) -> bool {
+    peer_capabilities
+        .get(&(addr, session))
+        .is_some_and(|capabilities| capabilities & CAP_CONFIRMED_KEYS != 0)
 }
 
 fn update_locked_host(
@@ -854,7 +864,8 @@ impl ListenTask {
                                         "dropping input without active ownership from {addr} session {session}"
                                     );
                                 } else {
-                                    self.emulation_proxy.consume(event, addr);
+                                    let confirms = confirms_keys(&peer_capabilities, addr, session);
+                                    self.emulation_proxy.consume(event, addr, confirms);
                                 }
                             }
                             ProtoEvent::HandoverInput { serial, event } => {
@@ -866,7 +877,8 @@ impl ListenTask {
                                     serial,
                                 ) == TransactionalInputDisposition::Consume
                                 {
-                                    self.emulation_proxy.consume(event, addr);
+                                    let confirms = confirms_keys(&peer_capabilities, addr, session);
+                                    self.emulation_proxy.consume(event, addr, confirms);
                                 } else {
                                     log::debug!(
                                         "rejecting input for unowned handover {serial} from {addr} session {session}"
@@ -899,6 +911,7 @@ impl ListenTask {
                                     self.emulation_proxy.consume(
                                         Event::Clipboard(ClipboardEvent::Text(content.clone())),
                                         addr,
+                                        false,
                                     );
                                     // Hand off to Service so it can
                                     // (a) suppress an immediate self-
@@ -1326,7 +1339,7 @@ pub(crate) struct EmulationProxy {
 }
 
 enum ProxyRequest {
-    Input(Event, SocketAddr),
+    Input(Event, SocketAddr, bool),
     Remove(SocketAddr),
     /// Terminal DTLS teardown. Unlike `Remove`, also discard per-address
     /// settings because a reconnect normally arrives from a new ephemeral
@@ -1468,11 +1481,12 @@ impl EmulationProxy {
         event
     }
 
-    fn consume(&self, event: Event, addr: SocketAddr) {
+    /// `confirms`: the peer has `CAP_CONFIRMED_KEYS`
+    fn consume(&self, event: Event, addr: SocketAddr, confirms: bool) {
         // ignore events if emulation is currently disabled
         if self.emulation_active.get() {
             self.request_tx
-                .send(ProxyRequest::Input(event, addr))
+                .send(ProxyRequest::Input(event, addr, confirms))
                 .expect("channel closed");
         }
     }
@@ -1669,7 +1683,10 @@ impl EmulationTask {
         // display size until mousehop is quit.
         let mut bounds_poll = tokio::time::interval(Duration::from_secs(2));
         loop {
+            let unconfirmed_at = emulation.next_unconfirmed();
             tokio::select! {
+                // What has arrived by now is dealt with first.
+                biased;
                 _ = bounds_poll.tick() => {
                     let current_layout = emulation.display_layout();
                     let current_bounds = current_layout.as_ref().and_then(DisplayLayout::size);
@@ -1686,7 +1703,7 @@ impl EmulationTask {
                     }
                 }
                 e = self.request_rx.recv() => match e.expect("channel closed") {
-                    ProxyRequest::Input(event, addr) => {
+                    ProxyRequest::Input(event, addr, confirms) => {
                         let handle = match self.handles.get(&addr) {
                             Some(&handle) => handle,
                             None => {
@@ -1703,7 +1720,11 @@ impl EmulationTask {
                                 handle
                             }
                         };
-                        emulation.consume(event, handle).await?;
+                        if confirms {
+                            emulation.consume_confirmed(event, handle, Instant::now()).await?;
+                        } else {
+                            emulation.consume(event, handle).await?;
+                        }
                     },
                     ProxyRequest::Remove(addr) => {
                         if let Some(handle) = self.handles.remove(&addr) {
@@ -1768,6 +1789,14 @@ impl EmulationTask {
                     ProxyRequest::Terminate => break Ok(()),
                     ProxyRequest::Reenable => continue,
                 },
+                _ = tokio::time::sleep_until(unconfirmed_at.unwrap_or_else(Instant::now).into()),
+                    if unconfirmed_at.is_some() =>
+                {
+                    let n = emulation.release_unconfirmed(Instant::now()).await?;
+                    if n > 0 {
+                        log::info!("the network stalls: let go of {n} held keys for now");
+                    }
+                }
             }
         }
     }
@@ -1797,7 +1826,7 @@ async fn wait_for_termination(
     loop {
         match rx.recv().await.expect("channel closed") {
             ProxyRequest::Terminate => return,
-            ProxyRequest::Input(_, _) => continue,
+            ProxyRequest::Input(..) => continue,
             ProxyRequest::Remove(addr) => {
                 handles.remove(&addr);
             }

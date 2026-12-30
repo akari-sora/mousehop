@@ -45,6 +45,9 @@ Input is sent in UDP packets, and Wi-Fi loses some of them. Mousehop therefore s
 several times within 0.6 seconds, so that a lost packet does not leave a key stuck and rarely costs a letter. The receiver ignores what it already knows.
 The sending side has to be up to date for this; mouse buttons are only sent again when the receiving side is as well.
 
+A network can also stall for a moment, for example while a computer moves to another access point. When a held key is not confirmed by its peer
+for 0.18 seconds, it is let go until the network is back, so that no letter runs on. This needs an up-to-date Mousehop on both sides.
+
 ## OS Support
 
 Most current desktop environments and operating systems are fully supported, this includes
