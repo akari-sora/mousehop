@@ -2505,11 +2505,11 @@ mod command_ctrl_tests {
         let mut task = capture_task(None);
         task.add_capture(7, Position::Right, CaptureType::Default, false, None);
         task.add_capture(8, Position::Right, CaptureType::EnterOnly, false, None);
-        task.set_cross_axis_range(8, Some((100, 200)));
+        task.set_cross_axis_range(8, Some((100, 200).into()));
         assert_eq!(task.cross_axis_range_at(Position::Right), None);
 
-        task.set_cross_axis_range(7, Some((0, 900)));
-        assert_eq!(task.cross_axis_range_at(Position::Right), Some((0, 900)));
+        task.set_cross_axis_range(7, Some((0, 900).into()));
+        assert_eq!(task.cross_axis_range_at(Position::Right), Some((0, 900).into()));
         task.remove_capture(7);
         assert_eq!(task.cross_axis_range_at(Position::Right), None);
     }
